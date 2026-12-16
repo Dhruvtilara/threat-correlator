@@ -138,14 +138,9 @@ python -m uvicorn backend.app.main:app --port 8000
 | SOC dashboard | http://localhost:8000/dashboard/ |
 | API docs | http://localhost:8000/docs |
 
-**Before first use of the dashboard**, open `frontend/static/api.js` and set:
-
-```js
-const USE_MOCKS = false;
-```
-
-That switch exists so the frontend could be built before the backend did. With it left `true`
-the dashboard shows fixture data instead of your real results.
+`frontend/static/api.js` ships with live API mode enabled (`const USE_MOCKS = false;`).
+Leave it `false` when running against the FastAPI backend; only flip it to `true` if
+previewing the dashboard UI against static fixture data without the backend.
 
 Correlation re-runs automatically every 15 seconds. To force it:
 

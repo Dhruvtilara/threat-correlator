@@ -46,7 +46,7 @@
                 card.innerHTML = `
                     <a href="/products/${p.id}" class="product-link">
                         <div class="product-img" style="background: ${p.gradient}">
-                            <img src="${p.image}" alt="${p.name}" loading="lazy" onerror="this.style.opacity='0'">
+                            ${p.image ? `<img src="${p.image}" alt="${p.name}" loading="lazy" onerror="this.style.opacity='0'">` : ''}
                         </div>
                         <div class="product-info">
                             <div class="product-category">${p.category}</div>
