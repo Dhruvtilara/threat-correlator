@@ -4,7 +4,7 @@
 
 **AI-powered cyber threat intelligence.**
 
-Correlates scattered web security events into multi-stage incidents, scores their combined risk, and maps them to grounded response playbooks.
+Correlates scattered web security events into multi-stage incidents, scores their combined risk, and maps them to grounded response playbooks...
 
 <br />
 
