@@ -77,16 +77,23 @@ def scenario_brute_force(n: int = 30):
 
 
 def scenario_credential_stuffing(n: int = 20):
-    """Credential stuffing — slower, varying IPs simulated via User-Agent."""
+    """Credential stuffing — slower multi-account attempts from localhost with rotating User-Agents."""
     print(f"[credential_stuffing] {n} stuffing attempts...")
     emails = [
         "alice@samplestore.test", "bob@samplestore.test",
         "carol@samplestore.test", "dave@example.com", "eve@company.org",
     ]
-    for _ in range(n):
+    user_agents = [
+        "python-requests/2.31.0",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+        "curl/8.4.0",
+        "Go-http-client/1.1",
+    ]
+    for i in range(n):
         email = random.choice(emails)
         pw = "Summer2024!"
-        status = _post("/login", {"email": email, "password": pw})
+        ua = user_agents[i % len(user_agents)]
+        status = _post("/login", {"email": email, "password": pw}, headers={"User-Agent": ua})
         print(f"  POST /login {email} → {status}")
         time.sleep(random.uniform(0.3, 1.5))
 

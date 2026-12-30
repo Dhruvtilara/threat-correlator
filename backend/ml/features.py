@@ -1,7 +1,7 @@
 """
-backend/ml/features.py  — Team 2 owns the list; Team 1 imports it.
-FEATURE_NAMES is the single source of truth for the 47-feature vector.
-DO NOT rename or reorder without both teams agreeing.
+backend/ml/features.py
+Shared 47-feature vector definition (`FEATURE_NAMES`).
+Keep feature order and names aligned across middleware, sensor, and training.
 """
 
 # 30 server-side features — populated by backend/app/middleware.py
@@ -73,8 +73,8 @@ assert len(set(FEATURE_NAMES)) == 47, "Duplicate feature name detected"
 N_FEATURES = len(FEATURE_NAMES)
 FEATURE_INDEX = {name: i for i, name in enumerate(FEATURE_NAMES)}
 
-# Only browser features may legitimately be NaN. If the server did not observe
-# something, that is a bug in the middleware, not missing data.
+# Browser features may be NaN when no sensor telemetry is present; server
+# features are always expected from middleware/counters.
 NAN_ALLOWED = set(BROWSER_FEATURES)
 
 
@@ -99,14 +99,10 @@ def shannon_entropy(s: str) -> float:
 
 def to_vector(features: dict[str, Any]):
     """
-    Dict -> ordered float vector, in FEATURE_NAMES order.
+    Convert a feature dict into an ordered float vector in FEATURE_NAMES order.
 
-    Missing browser features become NaN, which HistGradientBoostingClassifier
-    handles natively. Missing server features become 0.0 — the server always
-    observes something, so absence there means the value genuinely was zero.
-
-    Writing 0 for absent browser telemetry would be a lie: it would claim the
-    visitor moved the mouse zero times, when in fact no browser ran at all.
+    Missing browser features map to NaN (handled natively by HistGradientBoostingClassifier)
+    rather than 0.0, distinguishing absent telemetry from zero activity.
     """
     import numpy as np
 
@@ -133,15 +129,12 @@ def matrix_from_events(events):
 
 
 def empty_browser() -> dict[str, Optional[float]]:
-    """No sensor ran. Unknown is not zero."""
+    """Return all browser features initialized to None (absent telemetry)."""
     return {k: None for k in BROWSER_FEATURES}
 
 
 def validate(features: dict[str, Any]) -> list[str]:
-    """
-    Self-check for Team 1's middleware and sensor. Returns a list of problems;
-    empty means the feature dict is contract-compliant.
-    """
+    """Return contract-validation errors for a feature dict (empty if valid)."""
     problems = []
     unknown = set(features) - set(FEATURE_NAMES)
     if unknown:

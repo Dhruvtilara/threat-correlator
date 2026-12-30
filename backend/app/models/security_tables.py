@@ -1,14 +1,7 @@
 """
-backend/app/models/security_tables.py — Team 2.
+backend/app/models/security_tables.py
 
-Tables the intelligence layer needs that are not in tables.py. Declared against
-Team 1's Base so they are created by the same `Base.metadata.create_all()` and
-appear in the same SQLite file — no second engine, no migration step, and no
-edit to Team 1's schema file.
-
-  Feedback           analyst labels; the ONLY source of training labels
-  ModelVersion       model registry, including rejected candidates
-  IncidentFingerprint  campaign signatures for past-to-current matching
+SQLAlchemy models for Feedback, ModelVersion, and IncidentFingerprint.
 """
 
 from __future__ import annotations
@@ -25,13 +18,7 @@ def _utcnow() -> datetime:
 
 
 class Feedback(Base):
-    """
-    Human labels only.
-
-    Model predictions never enter this table. Training on your own confident
-    outputs is confirmation bias and is trivially poisoned — an attacker who can
-    generate traffic could teach the model that their traffic is normal.
-    """
+    """Analyst feedback labels applied to incidents or individual events."""
     __tablename__ = "feedback"
 
     id = Column(Integer, primary_key=True, index=True)
@@ -49,11 +36,7 @@ class Feedback(Base):
 
 
 class ModelVersion(Base):
-    """
-    Model registry. Rejected candidates are recorded, not discarded — a system
-    that refuses a bad update is more convincing evidence of a working
-    promotion gate than one that only ever succeeds.
-    """
+    """Model version registry, including both promoted and rejected candidates."""
     __tablename__ = "model_versions"
 
     id = Column(Integer, primary_key=True, index=True)
@@ -76,12 +59,8 @@ class ModelVersion(Base):
 
 class IncidentFingerprint(Base):
     """
-    A compact signature of HOW a campaign behaved — technique set, timing
-    profile, hour histogram — not who it was.
-
-    Kept separate from `incidents` so campaign matching survives a correlation
-    rebuild: incidents are dropped and recreated on every correlate() run, but
-    the record of what past campaigns looked like has to outlive that.
+    Compact behavioural signature (techniques, timing profile, hour histogram)
+    persisted separately from `incidents` across correlation rebuilds.
     """
     __tablename__ = "incident_fingerprints"
 

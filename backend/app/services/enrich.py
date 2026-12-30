@@ -1,18 +1,9 @@
 """
-Adamantine — enrichment.
+backend/app/services/enrich.py
 
-Turns a bare event into a scored one by answering three questions:
-
-  1. Did this probe map to a real vulnerability we actually run?
-  2. Is the source IP known-bad?
-  3. How much do we care about the asset it touched?
-
-Question 1 is what separates "someone poked at us" from "someone probed for
-Spring4Shell on the one host that runs Spring Boot". It is the single largest
-contributor to exploitability, and it is the reason the demo campaign escalates.
-
-All feed data is read from backend/app/data/feeds/ — nothing calls out at
-request time. Run scripts/fetch_feeds.py to populate the cache.
+Enriches events offline against local asset inventory (assets.csv), path-to-CVE
+mappings (path_cve_map.yaml), and cached threat-intel feeds in
+backend/app/data/feeds/ (populated by backend/scripts/fetch_feeds.py).
 """
 
 from __future__ import annotations
@@ -208,8 +199,7 @@ def enrich(url_path: str, http_status: int, asset_id: Optional[str],
             e.kev_added = kev.get(cve, {}).get("dateAdded")
             e.epss = epss.get(cve)
 
-            # Only claim exploitability if we ACTUALLY run the affected product.
-            # A Spring4Shell probe against a PHP host is noise, not a finding.
+            # Only assign full exploitability when the target asset runs the affected product.
             target = entry.get("asset")
             info = assets.get(target) if target else None
             product_match = bool(info and info.cpe_product == entry.get("product"))

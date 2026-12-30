@@ -118,34 +118,40 @@ function renderPriorityChart(split) {
     });
 }
 
+function esc(val) {
+    return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 function renderSourcesTable(sources) {
-    // The previous index.html had an incidents table, but the brief says Overview has a "top_sources" table
-    // Let's repurpose that table id="incidentsTable" -> id="sourcesTable"
-    let table = document.getElementById('incidentsTable'); // Will rename in HTML later if needed
+    let table = document.getElementById('incidentsTable');
     if (!table) return;
-    
-    // Quick fix: Update headers dynamically since I didn't replace them in HTML
+
     const thead = table.querySelector('thead tr');
-    if(thead.children[0].textContent !== 'ASN') {
+    if (thead.children[0].textContent !== 'ASN') {
         thead.innerHTML = `<th>ASN</th><th>Name</th><th>Country</th><th>Events</th><th>Flags</th>`;
     }
 
     const tbody = table.querySelector('tbody');
     tbody.innerHTML = '';
-    
+
     sources.forEach(src => {
         const tr = document.createElement('tr');
-        if (src.is_hosting || src.reputation_hit) tr.style.backgroundColor = 'rgba(239, 68, 68, 0.05)'; // flag row
-        
+        if (src.is_hosting || src.reputation_hit) tr.style.backgroundColor = 'rgba(239, 68, 68, 0.05)';
+
         const flags = [];
         if (src.is_hosting) flags.push('<span class="badge" style="background:#ea580c">Hosting</span>');
         if (src.reputation_hit) flags.push('<span class="badge" style="background:#dc2626">Reputation</span>');
-        
+
         tr.innerHTML = `
-            <td>AS${src.asn}</td>
-            <td>${src.asn_name}</td>
-            <td>${src.country}</td>
-            <td>${src.events.toLocaleString()}</td>
+            <td>AS${esc(src.asn)}</td>
+            <td>${esc(src.asn_name)}</td>
+            <td>${esc(src.country)}</td>
+            <td>${Number(src.events || 0).toLocaleString()}</td>
             <td>${flags.join(' ')}</td>
         `;
         tbody.appendChild(tr);
@@ -153,7 +159,6 @@ function renderSourcesTable(sources) {
 }
 
 function renderTicker(events) {
-    // Requires a ticker element, we will create one below the tables
     let tickerContainer = document.getElementById('eventTicker');
     if (!tickerContainer) {
         const row = document.querySelector('.data-row');
@@ -167,19 +172,20 @@ function renderTicker(events) {
         document.querySelector('.data-row').style.gap = '20px';
         tickerContainer = document.getElementById('eventTicker');
     }
-    
+
     tickerContainer.innerHTML = '';
     events.forEach(ev => {
         const div = document.createElement('div');
         div.className = 'ticker-item';
-        // newest at top, rows with incident link to it
-        const link = ev.incident_id ? `<a href="incident.html?id=${ev.incident_id}" style="color:var(--accent-blue)">${ev.incident_id}</a>` : '<span style="color:var(--text-secondary)">No Incident</span>';
-        
+        const link = ev.incident_id
+            ? `<a href="incident.html?id=${encodeURIComponent(ev.incident_id)}" style="color:var(--accent-blue)">${esc(ev.incident_id)}</a>`
+            : '<span style="color:var(--text-secondary)">No Incident</span>';
+
         div.innerHTML = `
-            <div style="font-size:11px; color:var(--text-secondary)">${fmtTime(ev.ts)}</div>
-            <div style="font-family:monospace">${ev.src_ip}</div>
-            <div style="flex-grow:1; text-overflow:ellipsis; overflow:hidden; white-space:nowrap;">${ev.url_path}</div>
-            <div style="width:80px;">${ev.pred_class}</div>
+            <div style="font-size:11px; color:var(--text-secondary)">${esc(fmtTime(ev.ts))}</div>
+            <div style="font-family:monospace">${esc(ev.src_ip)}</div>
+            <div style="flex-grow:1; text-overflow:ellipsis; overflow:hidden; white-space:nowrap;">${esc(ev.url_path)}</div>
+            <div style="width:80px;">${esc(ev.pred_class)}</div>
             <div style="width:100px; text-align:right;">${link}</div>
         `;
         tickerContainer.appendChild(div);

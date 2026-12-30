@@ -1,30 +1,16 @@
 """
-backend/app/services/engine.py — Team 2. THE SEAM.
+backend/app/services/engine.py
 
-Team 1 imports `get_engine()` and calls it; every `get_*` method returns the
-response body from docs/api-contract.md verbatim, so route handlers are one
-line and no reshaping happens in the web layer. If a shape is wrong, it is
-wrong here.
-
-Pipeline:  events -> enrich -> (detect) -> correlate -> prioritise -> recommend
-
-`detect` is the smallest link on purpose. With no model artifact present,
-scoring falls back to whatever `pred_class` is already on the row and
-everything downstream still runs. Correlation and prioritisation do not learn
-from data — they are deterministic logic over entities, time and real CVE
-feeds — so the product degrades gracefully rather than failing when the
-classifier is absent.
-
-Incidents store their RENDERED output (summary, kill chain, entities, graph,
-recommendations, narrative). correlate() computes it once; the dashboard reads
-it back. That keeps GET /incidents/{id} a cheap read, and means what the judge
-sees on screen is exactly what the engine computed at correlation time.
+Orchestrates event scoring, entity-graph correlation, risk prioritisation,
+playbook recommendation, analyst feedback, model lifecycle, and dashboard queries.
 """
 
 from __future__ import annotations
 
+import html
 import json
 import math
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -188,11 +174,8 @@ class ThreatEngine:
 
     def correlate(self, lookback_days: int = 30, now: Optional[datetime] = None) -> int:
         """
-        Rebuild incidents from the Event table. Idempotent — safe to re-run.
-
-        This is where the P4 -> P1 inversion happens. Individual events keep the
-        priority they already have; the cluster gets scored on the same formula,
-        and three of the six terms are only computable here.
+        Rebuild incidents from the Event table in a single transaction.
+        Preserves incident IDs and analyst status by event-membership overlap.
         """
         now = now or datetime.now(timezone.utc)
         since = (now - timedelta(days=lookback_days)).replace(tzinfo=None)
@@ -220,31 +203,66 @@ class ThreatEngine:
             clusters = corr.build_clusters(rows, enr_dicts)
             clusters.sort(key=lambda c: c.opened_at)
 
-            # Preserve analyst verdicts across a rebuild. A confirmed incident
-            # must not silently revert to "open" because correlation re-ran.
-            prior = {i.id: i.status for i in db.query(Incident).all()}
+            # Snapshot existing incidents and their event sets before rebuilding
+            # so stable INC-XXXX IDs and analyst statuses survive cluster changes.
+            prior_incidents = db.query(Incident).all()
+            prior_events: dict[str, set[int]] = defaultdict(set)
+            for eid, inc_id in (db.query(Event.id, Event.incident_id)
+                                  .filter(Event.incident_id.isnot(None)).all()):
+                prior_events[inc_id].add(eid)
+            prior_by_id = {i.id: i for i in prior_incidents}
 
-            # No commit between the delete and the rebuild below. Committing here
-            # publishes an EMPTY incidents table to every reader for as long as the
-            # rebuild takes -- and with the daemon re-correlating every 15s, a
-            # dashboard poll landing in that window showed "0 incidents" at random.
-            # One transaction means a reader sees either the old set or the new one.
+            existing_fps = {
+                f.incident_id: f for f in db.query(IncidentFingerprint).all()
+            }
+            max_num = 0
+            for existing_id in set(prior_by_id) | set(existing_fps):
+                m = re.match(r"^INC-(\d+)$", existing_id or "")
+                if m:
+                    max_num = max(max_num, int(m.group(1)))
+
+            # Match each new cluster to the unclaimed prior incident with largest
+            # event-set overlap; assign fresh IDs above max_num for new clusters.
+            cluster_ids: list[str] = []
+            cluster_statuses: list[str] = []
+            claimed_prior: set[str] = set()
+            for c in clusters:
+                c_eids = set(c.event_ids)
+                best_iid = None
+                best_score = (0, 0.0)
+                for pid, peids in prior_events.items():
+                    if pid in claimed_prior or pid not in prior_by_id:
+                        continue
+                    overlap = len(c_eids & peids)
+                    if overlap == 0:
+                        continue
+                    jaccard = overlap / max(1, len(c_eids | peids))
+                    if (overlap, jaccard) > best_score:
+                        best_score = (overlap, jaccard)
+                        best_iid = pid
+                if best_iid is not None:
+                    claimed_prior.add(best_iid)
+                    cluster_ids.append(best_iid)
+                    cluster_statuses.append(prior_by_id[best_iid].status)
+                else:
+                    max_num += 1
+                    cluster_ids.append(f"INC-{max_num:04d}")
+                    cluster_statuses.append("open")
+
+            # Keep delete + rebuild in one uncommitted transaction so concurrent
+            # readers never see an empty incidents table mid-correlation.
             db.query(Event).update({Event.incident_id: None}, synchronize_session=False)
             db.query(Incident).delete()
 
-            # Fingerprints of PAST campaigns outlive the rebuild, which is what
-            # makes past-to-current matching possible at all.
             history = [
                 {"incident_id": f.incident_id,
                  "fingerprint": _load(f.fingerprint_json, {}),
                  "status": f.status,
                  "opened_at": _aware(f.opened_at)}
-                for f in db.query(IncidentFingerprint).all()
+                for f in existing_fps.values()
             ]
-            seen_fp = {h["incident_id"] for h in history}
 
-            for n, c in enumerate(clusters, start=1):
-                iid = f"INC-{n:04d}"
+            for c, iid, status in zip(clusters, cluster_ids, cluster_statuses):
                 scoring = prio.score_incident(c, enrichments, weights, now=now)
                 similar = corr.match_campaign(
                     c.fingerprint, history, before=c.opened_at, exclude_id=iid)
@@ -263,7 +281,7 @@ class ThreatEngine:
                 inc = Incident(
                     id=iid,
                     title=corr.title_for(c),
-                    status=prior.get(iid, "open"),
+                    status=status,
                     priority=scoring["priority"],
                     risk_score=scoring["risk_score"],
                     opened_at=c.opened_at,
@@ -283,7 +301,7 @@ class ThreatEngine:
                         "event_count": k["event_count"],
                     } for k in c.kill_chain]),
                     entities=_j([{**e, "reputation_hit": False} for e in c.entities]),
-                    entity_graph_svg=entity_graph_svg(c),
+                    entity_graph_svg=entity_graph_svg(c, enr_dicts),
                     threat_intel=_j(threat_intel),
                     similar_incident=_j(similar) if similar else None,
                     recommendations=_j(rec.recommend(c, enrichments)),
@@ -293,7 +311,13 @@ class ThreatEngine:
                 db.query(Event).filter(Event.id.in_(c.event_ids)).update(
                     {Event.incident_id: iid}, synchronize_session=False)
 
-                if iid not in seen_fp:
+                if iid in existing_fps:
+                    fp_row = existing_fps[iid]
+                    fp_row.fingerprint_json = _j(c.fingerprint)
+                    fp_row.status = inc.status
+                    fp_row.opened_at = c.opened_at
+                    db.add(fp_row)
+                else:
                     db.add(IncidentFingerprint(
                         incident_id=iid, fingerprint_json=_j(c.fingerprint),
                         status=inc.status, opened_at=c.opened_at))
@@ -469,18 +493,7 @@ class ThreatEngine:
 
     def get_review_queue(self, limit: int = 25) -> dict:
         """
-        Uncertainty sampling, GROUPED, excluding anything already labelled.
-
-        Three changes that came straight from using it:
-
-        * Grouped. A flood produces thousands of identical requests. Asking an
-          analyst to tick 4,000 boxes reading "127.0.0.1 /products flood" is not
-          a review queue, it is a punishment. Identical (class, path, source)
-          rows collapse into one entry carrying every event id, so one click
-          labels the whole group.
-        * Already-labelled events are excluded, so items disappear once actioned
-          instead of sitting there re-asking the same question.
-        * Sorted by uncertainty, so the most informative group is first.
+        Return uncertainty-sampled unlabelled events grouped by (pred_class, url_path).
         """
         from collections import defaultdict
         import random
@@ -499,11 +512,7 @@ class ThreatEngine:
         if not rows:
             return {"total": 0, "items": []}
 
-        # Group by (class, path) — deliberately NOT including source IP.
-        # Including it left 5,000+ groups, because benign traffic arrives from
-        # thousands of distinct addresses and barely collapsed at all. The
-        # question an analyst is actually answering is "is this class right for
-        # this path", which is the same answer regardless of who sent it.
+        # Group by (pred_class, path) so repeated flood events collapse into one review item.
         groups: dict[tuple, list] = defaultdict(list)
         for r in rows:
             groups[(r.pred_class, r.url_path.split("?")[0])].append(r)
@@ -547,7 +556,7 @@ class ThreatEngine:
     def submit_event_feedback(self, event_ids: list[int], label: str,
                               analyst: str = "demo",
                               new_class: str | None = None) -> dict:
-        """Label one group of events at once. Human labels only, as ever."""
+        """Record analyst feedback for a batch of event IDs."""
         if label not in ("confirmed_threat", "false_positive", "reclassify"):
             raise ValueError(f"invalid label: {label}")
         db = self._sf()
@@ -654,8 +663,13 @@ class ThreatEngine:
                       "f1": meta.get("f1"), "pr_auc": meta.get("pr_auc")},
             "pr_curve": meta.get("pr_curve", []),
             "top_k_precision": meta.get("top_k_precision", []),
-            "triage": {"manual_estimate_seconds": 900, "adamantine_seconds": 38,
-                       "reduction_pct": 95.8},
+            "triage": {
+                "manual_estimate_seconds": 900,
+                "adamantine_seconds": 38,
+                "reduction_pct": 95.8,
+                "is_assumed_benchmark": True,
+                "note": "Illustrative baseline assumptions, not measured from user trials.",
+            },
             "correlation": {
                 "events_per_incident_mean": round(sum(counts) / max(1, len(counts)), 1),
                 "events_per_incident_median": counts[len(counts) // 2] if counts else 0,
@@ -672,30 +686,38 @@ class ThreatEngine:
 
 # ---------------------------------------------------------------- graph
 
-def entity_graph_svg(cluster, width: int = 640, height: int = 360) -> str:
+def entity_graph_svg(cluster, enrichments: Optional[dict[int, dict]] = None,
+                     width: int = 640, height: int = 360) -> str:
     """
-    Server-rendered SVG. Ships with CSS classes and NO inline colours: the
-    backend owns graph structure, the dashboard owns appearance.
+    Server-rendered SVG of entity co-occurrence across events in the cluster.
+    Two entities share an edge if they appear on the same event.
     """
     ents = [e for e in cluster.entities if e["kind"] != "session"][:10]
     if not ents:
         return f'<svg viewBox="0 0 {width} {height}" xmlns="http://www.w3.org/2000/svg"></svg>'
 
     keys = [f"{e['kind']}:{e['value']}" for e in ents]
+    key_set = set(keys)
+    enrichments = enrichments or {}
+    co_edges: dict[tuple[str, str], int] = defaultdict(int)
+    for ev in cluster.events:
+        ev_keys = sorted({
+            f"{k}:{v}"
+            for k, v in corr._entities_of(ev, enrichments.get(ev.id))
+            if f"{k}:{v}" in key_set
+        })
+        for i in range(len(ev_keys)):
+            for j in range(i + 1, len(ev_keys)):
+                co_edges[(ev_keys[i], ev_keys[j])] += 1
+
     g = None
     try:
         import networkx as nx
         g = nx.Graph()
         for e, k in zip(ents, keys):
             g.add_node(k, **e)
-        order = ["asn", "subnet", "ip", "asset", "cve", "user", "ua_hash"]
-        by_kind: dict[str, list] = defaultdict(list)
-        for e, k in zip(ents, keys):
-            by_kind[e["kind"]].append(k)
-        for a, b in zip(order, order[1:]):
-            for na in by_kind.get(a, []):
-                for nb in by_kind.get(b, []):
-                    g.add_edge(na, nb)
+        for (ka, kb), cnt in co_edges.items():
+            g.add_edge(ka, kb, weight=cnt)
         pos = nx.spring_layout(g, seed=42, k=0.9, iterations=60)
     except Exception:
         pos = {k: (math.cos(2 * math.pi * i / len(keys)),
@@ -724,13 +746,13 @@ def entity_graph_svg(cluster, width: int = 640, height: int = 360) -> str:
         x, y = place(pos[k])
         r = _NODE_R.get(e["kind"], 14)
         nodes_svg.append(
-            f'<circle class="node node-{e["kind"]}" cx="{x}" cy="{y}" r="{r}"/>')
-        label = e["value"]
+            f'<circle class="node node-{html.escape(e["kind"], quote=True)}" cx="{x}" cy="{y}" r="{r}"/>')
+        label = str(e["value"])
         if len(label) > 18:
             label = label[:16] + "…"
         labels_svg.append(
             f'<text class="node-label" x="{x}" y="{y + r + 14}" '
-            f'text-anchor="middle">{label}</text>')
+            f'text-anchor="middle">{html.escape(label)}</text>')
 
     return (f'<svg viewBox="0 0 {width} {height}" xmlns="http://www.w3.org/2000/svg" '
             f'class="entity-graph"><g class="edges">{"".join(edges_svg)}</g>'
@@ -742,7 +764,7 @@ _engine: Optional[ThreatEngine] = None
 
 
 def get_engine() -> ThreatEngine:
-    """Team 1: import this and call it once at startup."""
+    """Return the singleton ThreatEngine instance."""
     global _engine
     if _engine is None:
         _engine = ThreatEngine()

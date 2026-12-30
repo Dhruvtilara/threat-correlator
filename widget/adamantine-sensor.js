@@ -1,28 +1,14 @@
 /*
- * adamantine-sensor.js — the browser half of the split sensor.
+ * adamantine-sensor.js — client-side browser telemetry collector.
  *
  *   <script src="/adamantine-sensor.js" data-key="adm_live_demo" defer></script>
  *
- * Collects the 16 BROWSER_FEATURES from backend/ml/features.py and POSTs them
- * to /api/v1/telemetry, where they are fused onto the server-side events for
- * the same session.
+ * Collects the 16 timing/count browser features from backend/ml/features.py
+ * and POSTs them to /api/v1/telemetry for session fusion with server events.
  *
- * WHY THIS EXISTS SEPARATELY FROM THE SERVER SENSOR
- * JavaScript cannot see the client's own IP address, its ASN, packet sizes or
- * TLS handshake — those are network-layer facts only the server observes. The
- * server, in turn, cannot see mouse movement or typing rhythm. Neither half is
- * sufficient, and the split is what produces the single most discriminating
- * feature in the model: a scripted attacker hitting the API directly never
- * runs this file, so `browser_telemetry_present` comes back 0.
- *
- * PRIVACY
- * Timings and counts only. Key IDENTITIES are never read, never stored and
- * never transmitted — we record *when* a key was pressed, never *which*. Form
- * values are never touched. That is the honest answer when someone asks what
- * this script does to their users.
- *
- * It must also never break the host page: everything is wrapped, failures are
- * swallowed, and the page works identically if this file 404s.
+ * Privacy: records event timings and counts only; key identities and form
+ * input values are never read or transmitted. Note that `data-key` is a public
+ * client-side demo token (`adm_live_demo`), not a secret credential.
  */
 (function () {
   "use strict";
@@ -179,13 +165,8 @@
         for (var i = 0; i < 8; i++) v += "0123456789abcdef"[Math.floor(Math.random() * 16)];
         sessionStorage.setItem(k, v);
       }
-      // Mirror it into a cookie. Fusion happens server-side, and the server can
-      // only fuse on something it can see on the request itself -- it cannot
-      // read sessionStorage. Without this, every request from a real browser
-      // that has not logged in yet fuses to nothing and is recorded as "no
-      // JavaScript executed", which is exactly backwards for someone failing a
-      // login form. Random, first-party and session-scoped: it identifies a
-      // tab for the length of a visit, not a person.
+      // Mirror the visit id into a session-scoped cookie so pre-login server
+      // requests can fuse with browser telemetry (the server cannot read sessionStorage).
       document.cookie = k + "=" + v + "; path=/; SameSite=Lax";
       return v;
     } catch (_) {

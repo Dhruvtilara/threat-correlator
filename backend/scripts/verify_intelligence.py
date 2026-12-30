@@ -1,12 +1,8 @@
 """
-backend/scripts/verify_intelligence.py — Team 2 acceptance test.
+backend/scripts/verify_intelligence.py
 
-Run after seed.py. Asserts the thesis of the whole project:
-
-    the same events that score P4 individually must score P1 correlated
-
-If that inversion does not hold, correlation is doing nothing and the product
-is a classifier with extra steps. Every other check here is secondary.
+Verification script for the seeded correlation, enrichment, prioritisation,
+recommendation, and feedback pipeline.
 
     python backend/scripts/verify_intelligence.py
 """

@@ -1,22 +1,21 @@
 """
-backend/app/api/telemetry.py  — Team 1
+backend/app/api/telemetry.py
 POST /api/v1/telemetry — receives browser telemetry from widget/adamantine-sensor.js.
-Validates X-Adamantine-Key, fuses browser features into an Event row.
 """
 import json
 from datetime import datetime, timezone
-from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import settings
 from backend.app.database import get_db
+from backend.app.middleware import client_ip_for
 from backend.app.models.tables import Event
 from backend.app.counters import ip_counter
 from backend.app.schemas import TelemetryPayload
-from backend.app.services import detect
-from backend.ml.features import SERVER_FEATURES, BROWSER_FEATURES
+from backend.app.services import detect, enrich as enr
+from backend.ml.features import BROWSER_FEATURES
 
 router = APIRouter()
 
@@ -31,10 +30,10 @@ def ingest_telemetry(
     if x_adamantine_key != settings.API_KEY:
         raise HTTPException(status_code=401, detail="Invalid API key")
 
-    src_ip = request.client.host if request.client else "127.0.0.1"
+    src_ip = client_ip_for(request)
     user_agent = request.headers.get("user-agent")
+    enrichment = enr.enrich(payload.page, 200, None, src_ip, None, None)
 
-    # Build server features snapshot for this telemetry event
     server_feats = ip_counter.get_features(
         ip=src_ip,
         path=payload.page,
@@ -43,9 +42,13 @@ def ingest_telemetry(
         accept_lang=request.headers.get("accept-language"),
         header_count=len(request.headers),
         session_id=payload.session_id,
+        ip_reputation_hit=enrichment.ip_reputation_hit,
+        is_tor_exit=enrichment.is_tor_exit,
+        asn_is_hosting=enrichment.asn_is_hosting,
+        country_risk=enrichment.country_risk,
     )
 
-    # Browser features — None means "absent"; contract says absent → None NOT 0
+    # Absent browser telemetry leaves all 16 browser fields as None (not 0).
     b = payload.browser
     browser_feats: dict = {}
     if b is not None:
@@ -68,10 +71,6 @@ def ingest_telemetry(
             "hardware_concurrency": b.hardware_concurrency,
         }
         browser_telemetry_present = 1
-        # Cache it against the session so the middleware can fuse it into the
-        # SERVER-side events for the same visitor. Without this the sensor's
-        # data never reaches the events that actually get correlated, and every
-        # human looks like a bot.
         detect.remember_browser(payload.session_id, browser_feats)
     else:
         browser_feats = {k: None for k in BROWSER_FEATURES}
@@ -99,7 +98,6 @@ def ingest_telemetry(
         http_status=None,
         raw_json=json.dumps(raw),
         features_json=json.dumps(features),
-        # Team 2 fills these
         pred_class=None,
         pred_confidence=None,
         evidence_json=None,

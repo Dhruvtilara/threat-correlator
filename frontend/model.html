@@ -69,9 +69,7 @@
                     <section class="card">
                         <h3>Confusion Matrix (Heatmap)</h3>
                         <div style="position: relative; height: 300px; width: 100%;">
-                            <!-- Chart.js Matrix workaround since core Chart.js doesn't have native heatmaps without the external matrix plugin.
-                                 Since we can't use external plugins/CDNs, we will render it using an HTML grid or fallback to a bubble chart. 
-                                 Wait, rendering as HTML Grid is much more reliable and looks better than hacking Chart.js without plugins. -->
+                            <!-- Confusion matrix rendered as a CSS grid -->
                             <div id="htmlHeatmap" style="display: grid; height: 100%; gap: 2px; padding: 10px 0 0 100px; position: relative;"></div>
                         </div>
                     </section>

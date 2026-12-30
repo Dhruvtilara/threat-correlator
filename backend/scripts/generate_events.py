@@ -1,21 +1,11 @@
 """
-backend/scripts/generate_events.py — SHARED.
+backend/scripts/generate_events.py
 
-Generates the historical Event table that correlation runs against: ~56,000
-events over 30 days of benign traffic, with five attack campaigns planted in it.
+Generates a 30-day synthetic Event table (~53,000 events) containing benign
+traffic and planted attack campaigns. Writes events only (no pre-built
+incidents) so correlation discovers incidents directly from the event stream.
 
-It writes EVENTS ONLY. No incidents, ever. correlate() has to rediscover all
-five campaigns from the events alone — which is the point. If the incidents
-were seeded, the dashboard would be showing results the engine never computed,
-and "did your system derive this or did you type it in?" would have a bad
-answer.
-
-Every event is scored P3 or P4 individually, by construction rather than by
-tuning: a single event touches one asset and reaches one ATT&CK tactic, so
-blast_radius and kill_chain_depth sit at their floor and three of the six risk
-terms cannot contribute. The P1s only exist after correlation.
-
-Called from seed.py. Can also be run standalone against an existing database:
+Usage:
     python -m backend.scripts.generate_events
 """
 
@@ -167,14 +157,13 @@ def _row(EventCls, ts, src_ip, asn, country, url_path, status, asset_id,
     features["browser_telemetry_present"] = (
         0 if features.get("mouse_move_count") is None else 1)
 
-    # Individual events score low BY CONSTRUCTION, not by tuning: one asset,
-    # one tactic, so blast_radius and kill_chain_depth are at their floor.
+    # Individual events score P3 or P4 because blast_radius and kill_chain_depth
+    # are minimal for a single request.
     risk = round(min(100.0, confidence * 34
                      + (12 if features["sensitive_path_hit"] else 0)), 1)
 
-    # Historical events carry the same evidence a live one would. Without it
-    # the detail page shows blank "why?" panels for anything older than the
-    # current session, which is most of what a judge will click on.
+    # Populate evidence_json so historical seeded events render detail panels
+    # consistently with live middleware events.
     from backend.app.services.detect import evidence_for
     keys = ["browser_telemetry_present", "req_rate_60s"]
     if features.get("auth_fail_ip_60s"):
@@ -198,6 +187,7 @@ def _row(EventCls, ts, src_ip, asn, country, url_path, status, asset_id,
         evidence_json=json.dumps(evidence_for(features, keys)),
         attack_technique=technique,
         individual_priority=priority_for(risk),
+        ground_truth=pred_class,
     )
 
 
@@ -216,10 +206,7 @@ def benign_day(EventCls, rnd, day_start, n):
         path, asset = rnd.choice(BENIGN_PATHS)
         feats = server_features(rnd)
 
-        # ~9% of legitimate traffic never runs JavaScript: mobile app clients,
-        # RSS readers, uptime monitors, link previewers, someone with curl.
-        # Real sites see this constantly. Omitting it would make the absence of
-        # telemetry a perfect attack signal, which it is not.
+        # ~9% of legitimate requests omit JS telemetry (monitors, link previews, curl).
         roll = rnd.random()
         if roll < 0.09:
             feats.update(absent_browser())
@@ -228,15 +215,8 @@ def benign_day(EventCls, rnd, day_start, n):
         else:
             feats.update(human_browser(rnd))
 
-        # ~4% of benign traffic looks superficially like an attack: search
-        # engine crawlers walking the catalogue, a monitoring probe polling
-        # fast, a shopper hammering refresh on a sale page.
-        #
-        # Without this the parameter ranges of each class are disjoint and the
-        # dataset is perfectly separable — every metric comes out at 1.000,
-        # which measures the generator rather than the model. Real traffic has
-        # no such clean boundary, and a classifier that has never seen an
-        # ambiguous request will not survive contact with one.
+        # ~4% of benign traffic includes crawlers or fast refresh bursts that
+        # overlap with attack feature ranges.
         if roll > 0.96:
             feats["req_rate_60s"] = rnd.randint(18, 60)
             feats["req_rate_10s"] = rnd.randint(4, 14)
@@ -411,14 +391,11 @@ def build(EventCls, days: int = 30, per_day: int = 1700) -> list:
         events += benign_day(EventCls, rnd, start + timedelta(days=d),
                              per_day + rnd.randint(-250, 250))
 
-    # Nothing may be dated in the future. benign_day spreads across all 24
-    # hours, so on the final day it invents traffic for hours that have not
-    # happened yet. Those events then outrank anything arriving live, and the
-    # Live Event Ticker appears frozen on seeded data while you browse.
+    # Prevent synthetic events from being dated in the future on the final day,
+    # which would otherwise keep live traffic buried beneath seeded rows in the ticker.
     events = [e for e in events if e.ts <= now.replace(tzinfo=None)]
 
-    # Four historical campaigns. Two share ASN 14061 with today's, so campaign
-    # fingerprint matching has a genuine near-neighbour rather than a contrived one.
+    # Historical campaigns; two share ASN 14061 with today's campaign for similarity matching.
     events += campaign(EventCls, rnd, start + timedelta(days=5, hours=2, minutes=11),
                        "185.220.101", 14061, "NL", [_uid(rnd), _uid(rnd), _uid(rnd)])
     events += campaign(EventCls, rnd, start + timedelta(days=12, hours=19),
@@ -431,10 +408,8 @@ def build(EventCls, days: int = 30, per_day: int = 1700) -> list:
     events += noisy_campaign(EventCls, rnd, start + timedelta(days=28, hours=23, minutes=41),
                              "flood", "185.220.101", 14061, "NL")
 
-    # Today: the demo campaign. Nine events, every one P4 on its own.
-    # Targets are the three seeded demo accounts.
-    # Anchored relative to now so the demo incident is always recent — a fixed
-    # clock hour would sit in the future if you seed in the morning.
+    # Recent demo campaign: 9 events, each individually P3 or P4, targeting the seeded accounts.
+    # Anchored relative to now so it stays inside the 30-day lookback window.
     events += campaign(EventCls, rnd, now - timedelta(minutes=75),
                        "185.220.101", 14061, "NL",
                        ["u_3b71ef", "u_c04d92", "u_8f2a1c"])

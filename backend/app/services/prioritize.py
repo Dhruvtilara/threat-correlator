@@ -1,19 +1,9 @@
 """
-Adamantine — prioritisation.
+backend/app/services/prioritize.py
 
-A transparent, six-term weighted formula. Not a model.
-
-That is a deliberate choice, not a shortcut. A security team will not act on a
-number it cannot interrogate, and "the model said 87" is not an answer when
-someone asks why they should wake up. Every term here is separately computed,
-separately stored, and rendered as a labelled segment of a stacked bar in the
-UI, so the answer to "why is this a P1" is to point at the screen.
-
-Three of the six terms — blast_radius, kill_chain_depth, and the asset spread
-inside asset_criticality — CANNOT be computed for a single event. That is the
-whole thesis of the product: the same nine events score P4 individually and
-P1 correlated, not because anything was reclassified, but because half the
-inputs to the score only exist once you look at events together.
+Six-term weighted risk scoring for events and correlated clusters.
+`blast_radius`, `kill_chain_depth`, and multi-asset spread depend on
+cluster-level context, so individual events remain lower-scored on the same scale.
 """
 
 from __future__ import annotations
@@ -139,11 +129,8 @@ def score_incident(cluster, enrichments: dict[int, Any],
     )
     risk, breakdown = score(terms, weights)
 
-    # No score flooring. An earlier version clamped three-tactic incidents up to
-    # 80, which made `points` stop summing to `risk_score` and quietly broke the
-    # stacked bar in the UI — a score you cannot decompose is exactly the black
-    # box this formula exists to avoid. The kill-chain curve above carries that
-    # weight honestly instead.
+    # Keep risk_score strictly equal to the weighted sum of `breakdown` terms
+    # (no score flooring) so UI stacked bars match the total score.
     escalated = depth >= 3
 
     return {

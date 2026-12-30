@@ -1,39 +1,15 @@
 """
-Adamantine — correlation engine.
+backend/app/services/correlate.py
 
-This is the product. Everything else supports it.
-
-A single web request is almost never alarming. A directory scan that 404s, one
-failed login, a request from a datacentre IP — each is noise, and any system
-that pages a human for them is worse than useless. The events that matter only
-become visible when you look at them *together*.
-
-So we never alert on events. We build a weighted graph of them, cut it into
-clusters, and alert on the clusters.
-
-Design notes worth knowing before changing anything here:
-
-  * Links are weighted by ENTITY SPECIFICITY. Two events sharing a session are
-    almost certainly the same actor (1.0). Two events sharing an ASN might both
-    just be on AWS (0.4). Weight reflects how much evidence the link actually is.
-
-  * Links DECAY with time gap rather than being hard-cut at a window boundary.
-    A fixed window is arbitrary — an attacker who waits 61 minutes defeats a
-    60-minute window. Decay means a stale link contributes a little instead of
-    nothing, so it can still tip a cluster over threshold when combined with
-    other evidence, but can never merge things on its own.
-
-  * High-fanout entities are SKIPPED. An entity shared by 500 events carries no
-    information (this is just inverse document frequency). Without this, every
-    event from a popular ASN links to every other and you get one giant useless
-    incident instead of forty real ones.
-
-  * Only non-normal events seed clusters. We do not build incidents out of
-    ordinary traffic.
+Entity-graph correlation engine. Links non-normal events across shared
+entities with exponential time decay within per-entity maximum windows,
+splits oversized multi-source components with Louvain community detection,
+and matches incident fingerprints against strictly earlier campaigns.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections import defaultdict
@@ -46,13 +22,11 @@ import yaml
 
 DATA = Path(__file__).resolve().parents[1] / "data"
 
-# ---------------------------------------------------------------- tuning
-#
-#   base   how much evidence this shared entity is, at zero time gap
-#   tau    decay constant in hours — weight halves roughly every 0.7*tau
-#   window hard ceiling in hours; beyond this we do not link at all
-#   cap    skip the entity entirely if it appears in more events than this
-#
+# Per-entity correlation link configuration:
+#   base    weight at zero time gap
+#   tau     exponential decay constant in hours
+#   window  hard maximum gap in hours (links past this are skipped)
+#   cap     bucket size threshold above which events are chained linearly in time
 ENTITY_LINKS: dict[str, dict[str, float]] = {
     "session": {"base": 1.00, "tau": 24.0, "window": 48.0, "cap": 400},
     "ip":      {"base": 1.00, "tau": 1.5,  "window": 6.0,  "cap": 400},
@@ -66,14 +40,10 @@ ENTITY_LINKS: dict[str, dict[str, float]] = {
 
 EDGE_CUT = 0.9          # summed weight below this is not a link
 
-# Campaign-match threshold. 0.75 was far too loose: the hour-of-day histogram
-# dominates the fingerprint vector, so any two clusters active at similar times
-# scored above it and 72 of 76 incidents claimed a historical match. A match
-# that fires on almost everything tells an analyst nothing, and "87% similar to
-# a confirmed attack" only carries weight if it is rare.
+# Minimum cosine similarity (plus technique overlap) for campaign matching.
 SIMILARITY_THRESHOLD = 0.88
-MAX_COMPONENT = 250     # above this, split with community detection
-ESCALATE_TACTICS = 3    # distinct tactics that force escalation
+MAX_COMPONENT = 250     # above this with >3 distinct source IPs, split with Louvain
+ESCALATE_TACTICS = 3    # distinct tactics that set the escalation flag
 
 
 @dataclass
@@ -170,6 +140,14 @@ def _entities_of(ev, enrichment: Optional[dict] = None) -> list[tuple[str, str]]
         out.append(("session", ev.session_id))
     if enrichment and enrichment.get("cve"):
         out.append(("cve", enrichment["cve"]))
+    if getattr(ev, "raw_json", None):
+        try:
+            raw = json.loads(ev.raw_json)
+            ua = raw.get("user_agent") or raw.get("ua")
+            if isinstance(ua, str) and ua.strip():
+                out.append(("ua_hash", hashlib.sha256(ua.encode("utf-8")).hexdigest()[:10]))
+        except (TypeError, ValueError):
+            pass
     return out
 
 
@@ -203,17 +181,8 @@ def build_clusters(events: list, enrichments: Optional[dict[int, dict]] = None,
         base, tau, window = cfg["base"], cfg["tau"], cfg["window"]
 
         if len(idxs) > cfg["cap"]:
-            # Too many events share this entity to compare them all — and an
-            # all-pairs pass here would be quadratic on the largest buckets.
-            #
-            # But skipping outright was wrong: a 3,000-request flood comes from
-            # ONE ip, so every strong entity exceeds its cap and the flood
-            # produced no incident at all. The loudest attack in the dataset was
-            # invisible.
-            #
-            # Chain adjacent-in-time events instead. That is linear, still
-            # yields one connected component, and reflects what a flood
-            # actually is — a continuous burst rather than a web of relations.
+            # Linearly chain adjacent-in-time events when a bucket exceeds its
+            # cap to avoid quadratic all-pairs expansion while preserving single-source bursts.
             chain = sorted(idxs, key=lambda i: events[i].ts)
             for a, b in zip(chain, chain[1:]):
                 gap = abs((events[b].ts - events[a].ts).total_seconds()) / 3600.0
@@ -248,11 +217,7 @@ def build_clusters(events: list, enrichments: Optional[dict[int, dict]] = None,
 
     clusters: list[Cluster] = []
     for members in groups.values():
-        # Community detection exists to break up SPURIOUS merges — many
-        # unrelated actors joined by an over-general link like a shared ASN.
-        # It must not be used on a single actor's burst: a 3,000-request flood
-        # from one IP is one incident, and running Louvain over its time-chain
-        # shatters it into dozens of meaningless fragments.
+        # Split oversized multi-source components with Louvain; keep single-source bursts intact.
         distinct_sources = len({events[i].src_ip for i in members})
         if len(members) > MAX_COMPONENT and distinct_sources > 3:
             for sub in _split_large(members, edges):
@@ -311,11 +276,7 @@ def _make_cluster(members: list[int], events: list,
         feats = json.loads(ev.features_json or "{}")
         tid, tname, tactic = technique_for(ev.pred_class, feats, ev.http_status, amap)
 
-        # A technique stored on the event WINS. detect.py assigned it while
-        # holding the actual request — it knows the URL path, which this
-        # reconstruction does not. Recomputing from features alone mislabelled
-        # bulk traffic as T1190 Initial Access purely because one sensitive
-        # path in the same window had returned 200.
+        # Preserve technique assigned at request time when available.
         if ev.attack_technique and ev.attack_technique != tid:
             tid = ev.attack_technique
             named = (amap.get("technique_names") or {}).get(tid)
@@ -374,11 +335,7 @@ def _timing_bucket(rows: list) -> str:
 
 
 def fingerprint(c: Cluster) -> dict:
-    """
-    A compact, comparable signature of *how* a campaign behaved — not who it
-    was. Two attacks from different IPs using the same tooling, timing and
-    technique set should look alike here.
-    """
+    """Build a behavioural signature (techniques, timing, ASN, asset tier, hour profile)."""
     from .enrich import load_assets
     assets = load_assets()
 
@@ -420,18 +377,10 @@ def match_campaign(fp: dict, history: list[dict],
                    before: Optional[datetime] = None,
                    exclude_id: Optional[str] = None) -> Optional[dict]:
     """
-    Compare a new cluster against past incidents.
+    Match a cluster fingerprint against strictly earlier historical incidents.
 
-    history: [{"incident_id", "fingerprint", "status", "opened_at"}, ...]
-
-    `before` is the current cluster's start. A match has to be strictly in the
-    past to mean anything, and enforcing that is also what stops a cluster
-    matching itself -- see the guard in the loop.
-    `exclude_id` drops one incident id outright.
-
-    This is what answers "correlate past to current". Shared ASN alone is not
-    enough — the technique set and timing profile have to line up too, which is
-    why we compare vectors rather than doing an entity lookup.
+    Requires at least one shared MITRE ATT&CK technique and `opened_at < before`
+    so an incident cannot match itself or subsequent clusters.
     """
     if not history:
         return None
@@ -444,13 +393,6 @@ def match_campaign(fp: dict, history: list[dict],
     target_tech = set(fp.get("techniques", []))
     best, best_score = None, 0.0
     for h in history:
-        # Correlation deletes and rebuilds every incident, but fingerprints
-        # deliberately outlive the rebuild -- so on the second pass a cluster
-        # finds its OWN fingerprint from the first pass and matches it at 1.0.
-        # "Past to current" means strictly past: the match must have opened
-        # before this cluster did. That excludes the cluster itself, and also
-        # excludes it when a shifted cluster count re-indexes it under a
-        # different id, which an id check alone would miss.
         if exclude_id is not None and h["incident_id"] == exclude_id:
             continue
         if before is not None:
@@ -458,9 +400,6 @@ def match_campaign(fp: dict, history: list[dict],
             if h_opened is None or h_opened >= before:
                 continue
         h_tech = set(h["fingerprint"].get("techniques", []))
-        # Two campaigns that share no technique are not the same campaign,
-        # however similar their timing looks. Requiring overlap here is what
-        # stops every burst of scraper traffic matching every other one.
         if not (target_tech & h_tech):
             continue
         s = _cosine(target, _vec(h["fingerprint"], vocab))

@@ -1,12 +1,5 @@
 
-// ---------------------------------------------------------------------------
-// Timestamps.
-//
-// The API returns ISO-8601 UTC ("2026-08-18T07:54:03Z"). Stripping the T and
-// the Z shows the raw UTC clock, so an analyst in IST saw their own activity
-// timestamped 5.5 hours in the past and reasonably concluded the dashboard
-// was not updating. Always parse and render in the viewer's local zone.
-// ---------------------------------------------------------------------------
+// Parse ISO-8601 UTC timestamps and display in the viewer's local timezone.
 function fmtTime(iso) {
     if (!iso) return '';
     const d = new Date(iso);
@@ -66,10 +59,20 @@ function showLoading(containerId) {
 
 function showError(containerId, message = "Failed to load data") {
     const el = document.getElementById(containerId);
-    if (el) el.innerHTML = `<div class="error-state">⚠️ ${message}</div>`;
+    if (!el) return;
+    el.innerHTML = '';
+    const div = document.createElement('div');
+    div.className = 'error-state';
+    div.textContent = message;
+    el.appendChild(div);
 }
 
 function showEmpty(containerId, message = "No data available") {
     const el = document.getElementById(containerId);
-    if (el) el.innerHTML = `<div class="empty-state">${message}</div>`;
+    if (!el) return;
+    el.innerHTML = '';
+    const div = document.createElement('div');
+    div.className = 'empty-state';
+    div.textContent = message;
+    el.appendChild(div);
 }

@@ -1,16 +1,12 @@
 """
-backend/scripts/verify_live.py — end-to-end test against a RUNNING server.
+backend/scripts/verify_live.py — end-to-end check against a running server.
 
-Exercises the real HTTP path, not the library: account creation, login,
-and four attack patterns driven exactly the way a person would drive them
-by hand. Then it asks the dashboard whether it noticed.
+Exercises real HTTP paths (registration, login, and four attack patterns),
+then checks deltas against a pre-test snapshot so pre-existing seeded rows
+cannot cause false passes.
 
     uvicorn backend.app.main:app --port 8000     # terminal 1
     python backend/scripts/verify_live.py        # terminal 2
-
-This is the check that matters for the demo. verify_intelligence.py proves the
-engine works on seeded history; this proves the system reacts to traffic
-arriving right now.
 """
 
 import sys
@@ -47,7 +43,7 @@ def check(label, ok, detail=""):
 def main():
     global failed
     try:
-        httpx.get(f"{BASE}/api/v1/overview", timeout=5)
+        httpx.get(f"{BASE}/api/v1/overview", timeout=15)
     except Exception:
         print(f"\n{RED}Server not reachable at {BASE}{OFF}")
         print("Start it first:  uvicorn backend.app.main:app --port 8000\n")
@@ -92,6 +88,13 @@ def main():
     check("seeded demo account still works", r.status_code == 200,
           f"status {r.status_code}")
 
+    # Snapshot baseline counts before driving live traffic so assertions
+    # verify new detections from this run rather than pre-existing seeded rows.
+    before_ov = c.get("/api/v1/overview").json()
+    before_events_total = before_ov["counters"]["events_total"]
+    before_classes = dict(before_ov.get("class_split", {}))
+    run_started_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
     # ------------------------------------------------------------- attacks
     print(f"\n{BOLD}driving attacks by hand{OFF}")
     atk = httpx.Client(base_url=BASE, timeout=20)
@@ -123,19 +126,32 @@ def main():
           f"{r.json().get('incidents')} incidents")
 
     ov = c.get("/api/v1/overview").json()
+    events_delta = ov["counters"]["events_total"] - before_events_total
+    check("live requests recorded", events_delta >= 100,
+          f"+{events_delta} events")
+
     classes = ov["class_split"]
-    live = {k: v for k, v in classes.items() if k != "normal"}
-    print(f"  {DIM}classes seen: {live}{OFF}")
+    deltas = {
+        k: classes.get(k, 0) - before_classes.get(k, 0)
+        for k in set(classes) | set(before_classes)
+        if k != "normal"
+    }
+    print(f"  {DIM}new non-normal events this run: { {k: v for k, v in deltas.items() if v} }{OFF}")
 
     for want in ("brute_force", "credential_stuffing", "dir_scan"):
-        check(f"detected {want}", classes.get(want, 0) > 0,
-              f"{classes.get(want, 0)} events")
-    check("detected flood or scraper",
-          classes.get("flood", 0) + classes.get("scraper", 0) > 0,
-          f"flood={classes.get('flood', 0)} scraper={classes.get('scraper', 0)}")
+        check(f"detected new {want}", deltas.get(want, 0) > 0,
+              f"+{deltas.get(want, 0)} events")
+    check("detected new flood or scraper",
+          deltas.get("flood", 0) + deltas.get("scraper", 0) > 0,
+          f"+flood={deltas.get('flood', 0)} +scraper={deltas.get('scraper', 0)}")
 
     incs = c.get("/api/v1/incidents").json()
-    check("incident queue populated", incs["total"] > 0, f"{incs['total']} incidents")
+    recent_incs = [
+        i for i in incs.get("incidents", [])
+        if (i.get("last_seen_at") or "") >= run_started_iso
+    ]
+    check("live incident created or updated", len(recent_incs) > 0,
+          f"{len(recent_incs)} incidents updated during run")
 
     if incs["incidents"]:
         top = incs["incidents"][0]

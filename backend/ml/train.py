@@ -1,32 +1,11 @@
 """
-backend/ml/train.py — Team 2.
+backend/ml/train.py
 
-Trains the traffic classifier and runs the promotion gate.
+Trains the HistGradientBoostingClassifier model and evaluates candidates
+against a frozen grouped holdout before promotion.
 
-    python -m backend.ml.train              # train and promote a first model
-    python -m backend.ml.train --evaluate   # metrics only, promote nothing
-
-Three decisions worth defending:
-
-  GROUPED SPLIT, NOT RANDOM. Requests inside one attack session are near
-  duplicates. Split them at random and the same burst lands in both train and
-  test, and you get a 99.9% that means nothing. We group by session where one
-  exists and by source IP otherwise, so an attacker seen in training is never
-  also in the holdout.
-
-  PR-AUC AND FPR-AT-RECALL, NOT ACCURACY. Attacks are a small fraction of
-  traffic. A model that answers "normal" every time scores ~92% accuracy and is
-  worthless. Precision-recall area and false-positive rate at fixed recall are
-  the numbers a SOC actually cares about.
-
-  A FROZEN HOLDOUT, CARVED ONCE. Its event ids are written to disk and reused
-  for every future retrain. A promotion gate measured against a moving target
-  is not a gate.
-
-Retraining never trains on the model's own predictions — only on human labels
-from the feedback table. Self-training on confident outputs is confirmation
-bias, and any attacker who can generate traffic could use it to teach the model
-that their traffic is normal.
+    python -m backend.ml.train              # train and promote candidate
+    python -m backend.ml.train --evaluate   # evaluate metrics only
 """
 
 from __future__ import annotations
@@ -65,21 +44,17 @@ MAX_FPR_REGRESSION = 1.05   # and must not raise false positives by >5%
 # ------------------------------------------------------------------ dataset
 
 def load_dataset(session_factory) -> dict[str, Any]:
-    """Pull labelled events out of the database into arrays."""
+    """Load events with explicit ground_truth labels (never detector pred_class)."""
     from backend.app.models.tables import Event
 
     db = session_factory()
     try:
         rows = (db.query(Event)
-                  .filter(Event.pred_class.isnot(None))
+                  .filter(Event.ground_truth.isnot(None))
                   .filter(Event.features_json.isnot(None))
                   .all())
-        # Group key. Requests in one session, or from one address inside the
-        # same 10-minute window, are near duplicates and must never straddle
-        # the split. Bucketing by time as well as address means a campaign
-        # running for hours still contributes to both sides, so every class is
-        # represented — grouping on the raw IP put whole attack classes
-        # entirely into train or entirely into test.
+        # Group by session_id or 10-minute source IP bucket so near-duplicate
+        # burst requests do not straddle the train/holdout split.
         data = []
         for r in rows:
             if r.session_id:
@@ -87,7 +62,7 @@ def load_dataset(session_factory) -> dict[str, Any]:
             else:
                 bucket = int(r.ts.timestamp() // 600) if r.ts else 0
                 key = f"ip:{r.src_ip}:{bucket}"
-            data.append((r.id, r.features_json, r.pred_class, key))
+            data.append((r.id, r.features_json, r.ground_truth, key))
     finally:
         db.close()
 
@@ -102,10 +77,7 @@ def load_dataset(session_factory) -> dict[str, Any]:
 
 
 def freeze_holdout(ids, groups, force: bool = False) -> set[int]:
-    """
-    Carve the holdout once and remember it. Every later retrain is measured
-    against exactly the same rows, which is what makes the gate meaningful.
-    """
+    """Persist and reuse a grouped holdout split across retrains."""
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     if HOLDOUT_FILE.exists() and not force:
         stored = set(json.loads(HOLDOUT_FILE.read_text()))
@@ -132,14 +104,12 @@ def build_model():
         early_stopping=True, validation_fraction=0.15,
         random_state=RANDOM_STATE,
     )
-    # Isotonic calibration so `pred_confidence` is a real probability rather
-    # than a number that merely looks like one — the risk formula multiplies
-    # by it, so a miscalibrated score corrupts every downstream priority.
+    # Fit isotonic calibration across 3 CV folds to adjust probability scores.
     return CalibratedClassifierCV(base, method="isotonic", cv=3)
 
 
 def evaluate(model, X, y) -> dict[str, Any]:
-    """Metrics that survive class imbalance, plus the confusion matrix."""
+    """Compute imbalanced classification metrics and confusion matrix."""
     from sklearn.metrics import (
         average_precision_score, confusion_matrix, f1_score,
         precision_recall_curve, precision_score, recall_score,
@@ -148,8 +118,7 @@ def evaluate(model, X, y) -> dict[str, Any]:
     pred = model.predict(X)
     labels = sorted(set(y) | set(pred))
 
-    # Binary view: is this an attack at all? This is the question the SOC asks,
-    # and the one where imbalance actually bites.
+    # Binary attack-vs-normal metrics account for class imbalance.
     y_bin = (y != "normal").astype(int)
     classes = list(model.classes_)
     proba = model.predict_proba(X)
@@ -187,13 +156,7 @@ def evaluate(model, X, y) -> dict[str, Any]:
 def top_k_precision_points(model, X, y,
                            ks: tuple[int, ...] = (5, 10, 20, 50, 100, 200, 500)
                            ) -> list[dict]:
-    """
-    Of the k events the model is most confident about, how many are real?
-
-    This is the number an analyst actually feels: they work a ranked queue from
-    the top down, and precision@k says what the first screenful is worth. PR-AUC
-    describes the whole curve, including the tail nobody triages.
-    """
+    """Precision among the top-k highest-confidence attack predictions."""
     y_bin = (y != "normal").astype(int)
     if not y_bin.any():
         return []
@@ -230,8 +193,7 @@ def pr_curve_points(model, X, y, n: int = 14) -> list[dict]:
 
 
 def feature_importance(model, X, y, top: int = 12) -> list[dict]:
-    """Permutation importance — a legitimate, citable method, and it also
-    feeds the Evidence Engine's ranking in services/detect.py."""
+    """Compute permutation feature importance on a subsample."""
     from sklearn.inspection import permutation_importance
     n = min(len(X), 4000)
     rs = np.random.RandomState(RANDOM_STATE)
@@ -278,14 +240,38 @@ def train(session_factory, promote: bool = True,
     holdout = freeze_holdout(ds["ids"], ds["groups"])
     is_test = np.array([int(i) in holdout for i in ds["ids"]])
 
+    tr_ids = ds["ids"][~is_test]
     X_tr, y_tr = ds["X"][~is_test], ds["y"][~is_test]
     X_te, y_te = ds["X"][is_test], ds["y"][is_test]
 
     n_feedback = 0
-    if extra is not None and len(extra[0]):
-        X_tr = np.vstack([X_tr, extra[0]])
-        y_tr = np.concatenate([y_tr, extra[1]])
-        n_feedback = len(extra[1])
+    if extra is not None:
+        if len(extra) == 3:
+            fb_ids, fb_X, fb_y = extra
+        else:
+            fb_ids, fb_X, fb_y = None, extra[0], extra[1]
+
+        if len(fb_y):
+            if fb_ids is not None:
+                id_to_idx = {int(eid): idx for idx, eid in enumerate(tr_ids)}
+                add_X, add_y = [], []
+                for eid, vec, lbl in zip(fb_ids, fb_X, fb_y):
+                    eid_int = int(eid)
+                    if eid_int in holdout:
+                        continue  # never train on holdout events
+                    if eid_int in id_to_idx:
+                        y_tr[id_to_idx[eid_int]] = lbl
+                    else:
+                        add_X.append(vec)
+                        add_y.append(lbl)
+                    n_feedback += 1
+                if add_X:
+                    X_tr = np.vstack([X_tr, np.vstack(add_X)])
+                    y_tr = np.concatenate([y_tr, np.array(add_y)])
+            else:
+                X_tr = np.vstack([X_tr, fb_X])
+                y_tr = np.concatenate([y_tr, fb_y])
+                n_feedback = len(fb_y)
 
     if len(set(y_tr)) < 2:
         return {"candidate_version": None, "promoted": False,
@@ -377,11 +363,11 @@ def train(session_factory, promote: bool = True,
 
 def retrain_with_feedback(session_factory) -> dict[str, Any]:
     """
-    Called by ThreatEngine.retrain(). Human labels only.
+    Retrain using pending analyst Feedback labels.
 
-    A `false_positive` verdict relabels that incident's events as normal; a
-    `confirmed_threat` keeps the predicted class but promotes it to a
-    verified label. Nothing here reads the model's own opinion.
+    Event-level feedback (`event_id` set) applies only to that event.
+    Incident-level feedback (`event_id` is None, `incident_id` set) applies
+    to all events currently assigned to that incident.
     """
     from backend.app.models.security_tables import Feedback
     from backend.app.models.tables import Event
@@ -390,31 +376,41 @@ def retrain_with_feedback(session_factory) -> dict[str, Any]:
     try:
         pending = (db.query(Feedback)
                      .filter(Feedback.consumed_by_version.is_(None)).all())
-        rows: list[tuple[str, str]] = []
+        by_event: dict[int, tuple[str, str]] = {}
         for fb in pending:
-            if not fb.incident_id:
-                continue
-            evs = db.query(Event).filter(Event.incident_id == fb.incident_id).all()
+            if fb.event_id is not None:
+                ev = db.query(Event).filter(Event.id == fb.event_id).first()
+                evs = [ev] if ev is not None else []
+            elif fb.incident_id:
+                evs = db.query(Event).filter(Event.incident_id == fb.incident_id).all()
+            else:
+                evs = []
+
             for e in evs:
+                if not e.features_json:
+                    continue
                 if fb.label == "false_positive":
-                    rows.append((e.features_json, "normal"))
+                    by_event[e.id] = (e.features_json, "normal")
                 elif fb.label == "reclassify" and fb.new_class:
-                    rows.append((e.features_json, fb.new_class))
-                elif fb.label == "confirmed_threat" and e.pred_class:
-                    rows.append((e.features_json, e.pred_class))
+                    by_event[e.id] = (e.features_json, fb.new_class)
+                elif fb.label == "confirmed_threat":
+                    confirmed_cls = fb.new_class or e.pred_class
+                    if confirmed_cls:
+                        by_event[e.id] = (e.features_json, confirmed_cls)
         pending_ids = [fb.id for fb in pending]
     finally:
         db.close()
 
     extra = None
-    if rows:
-        extra = (np.vstack([to_vector(json.loads(f or "{}")) for f, _ in rows]),
-                 np.array([c for _, c in rows]))
+    if by_event:
+        fb_ids = np.array(list(by_event.keys()))
+        fb_X = np.vstack([to_vector(json.loads(f or "{}")) for f, _ in by_event.values()])
+        fb_y = np.array([c for _, c in by_event.values()])
+        extra = (fb_ids, fb_X, fb_y)
 
     result = train(session_factory, promote=True, extra=extra)
 
-    # Mark labels consumed only if the candidate was actually promoted, so a
-    # rejected model does not silently burn the analyst's work.
+    # Mark labels consumed only if the candidate was promoted.
     if result["promoted"] and pending_ids:
         db = session_factory()
         try:

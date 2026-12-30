@@ -1,8 +1,6 @@
 """
-backend/app/counters.py  — Team 1
-In-memory rolling rate counters keyed by IP.
-Uses collections.deque — DO NOT query the database for rate math.
-Designed to be replaceable by Redis later without changing the interface.
+backend/app/counters.py
+In-memory rolling rate counters keyed by IP and session_id.
 """
 import time
 import math
@@ -52,7 +50,6 @@ class IPRateState:
         "auth_fail_60", "auth_success_after_fail",
         "paths_60", "statuses_60", "resp_bytes_60",
         "payload_bytes_history",
-        "session_start", "session_req_count",
         "_users_tried",
         "_last_auth_failed", "_last_email_tried"
     )
@@ -67,8 +64,6 @@ class IPRateState:
         self.statuses_60: deque = deque()        # (ts, status_code)
         self.resp_bytes_60: deque = deque()      # (ts, bytes)
         self.payload_bytes_history: deque = deque(maxlen=100)
-        self.session_start: Optional[float] = None
-        self.session_req_count: int = 0
         self._users_tried: deque = deque()
         self._last_auth_failed: bool = False
         self._last_email_tried: str = ""
@@ -80,6 +75,9 @@ class RateCounter:
     def __init__(self):
         self._state: Dict[str, IPRateState] = defaultdict(IPRateState)
         self._user_fails: Dict[str, _RollingDeque] = defaultdict(lambda: _RollingDeque(_WINDOW_60))
+        # Per-session (start_ts, request_count) so session_age_s and
+        # requests_this_session are isolated per session rather than shared across an IP.
+        self._session_state: Dict[str, list] = {}
 
     def _s(self, ip: str) -> IPRateState:
         return self._state[ip]
@@ -95,10 +93,15 @@ class RateCounter:
         st.req_60.push(now)
         st.req_300.push(now)
 
-        # Session tracking
-        if st.session_start is None:
-            st.session_start = now
-        st.session_req_count += 1
+        # Session tracking keyed by session_id when present
+        if session_id:
+            if session_id in self._session_state:
+                self._session_state[session_id][1] += 1
+            else:
+                if len(self._session_state) >= 10000:
+                    oldest = next(iter(self._session_state))
+                    self._session_state.pop(oldest, None)
+                self._session_state[session_id] = [now, 1]
 
         # Path + payload tracking for entropy / 404 ratio
         cutoff = now - _WINDOW_60
@@ -143,13 +146,7 @@ class RateCounter:
             st._last_email_tried = email
 
     def last_user_for(self, ip: str) -> Optional[str]:
-        """
-        Hashed user_id of the most recent account this address touched, so the
-        middleware can attribute an event to a user without seeing the email.
-
-        Same derivation as seed.py — an incident's `users_affected` only means
-        something if both sides produce identical ids.
-        """
+        """Return the hashed user_id (`u_<6hex>`) for the last email tried from this IP."""
         st = self._s(ip)
         email = getattr(st, "_last_email_tried", "")
         if not email:
@@ -185,9 +182,7 @@ class RateCounter:
         distinct_users_tried = len(set(e for _, e in st._users_tried))
         
         auth_fail_user_60 = self._user_fails[st._last_email_tried].count() if st._last_email_tried else 0
-        # One-shot flag. It describes THIS event ("a login just succeeded after
-        # failures"), not a permanent property of the address — leaving it set
-        # made every later request from that IP claim T1078 Valid Accounts.
+        # One-shot flag describing only the current auth-success event.
         auth_success_after_fails = 1 if st.auth_success_after_fail else 0
         st.auth_success_after_fail = False
 
@@ -223,11 +218,18 @@ class RateCounter:
         ua_known_tool = 1 if _is_known_tool_ua(user_agent) else 0
         ua_entropy_val = _shannon_entropy(list(user_agent or ""))
         accept_lang_missing = 1 if not accept_lang else 0
-        header_order_hash_known = 1  # simplified — no JA3 available in uvicorn
+        # Header-order fingerprinting is not implemented in this stack; keep 0
+        # to match seeded training data rather than reporting a constant 1.
+        header_order_hash_known = 0
 
-        # Session features
-        session_age = (now - st.session_start) if st.session_start else 0.0
-        requests_this_session = st.session_req_count
+        # Session features (scoped to session_id when provided; stateless = 1 req, 0s age)
+        sess = self._session_state.get(session_id) if session_id else None
+        if sess is not None:
+            session_age = max(0.0, now - sess[0])
+            requests_this_session = sess[1]
+        else:
+            session_age = 0.0
+            requests_this_session = 1
 
         # Time features
         import datetime as _dt
@@ -272,15 +274,8 @@ class RateCounter:
 # Helpers
 # ---------------------------------------------------------------------------
 
-# Paths that should never be reachable from the outside: config, secrets,
-# debug surfaces, admin tooling of software we don't intend to expose.
-#
-# /login, /register, /checkout and /admin are deliberately NOT here. They are
-# ordinary pages of the store. Listing them made every successful login score
-# sensitive_path_hit=1 with HTTP 200, which detect.py then labelled T1190
-# "Exploit Public-Facing Application" — so a customer signing in appeared in
-# the kill chain as an intrusion. Attacking those paths is caught by the auth
-# and rate features, which is the right signal for them.
+# Sensitive config, backup, and probe paths (ordinary routes like /login
+# and /checkout are excluded so normal user logins are not marked sensitive).
 _SENSITIVE_PATHS = frozenset([
     "/.env", "/.git/config", "/.git/HEAD", "/.aws/credentials", "/.DS_Store",
     "/wp-admin/", "/phpmyadmin/", "/actuator/env", "/actuator/heapdump",

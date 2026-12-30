@@ -1,16 +1,8 @@
 """
-backend/app/api/dashboard.py — all /api/v1/* dashboard endpoints.
+backend/app/api/dashboard.py — /api/v1/* dashboard endpoints.
 
-Every handler is one line: call ThreatEngine, return the dict. Response shapes
-are contract-frozen in docs/api-contract.md, and the engine already returns
-them verbatim — so nothing is reshaped here. If a shape is wrong it is wrong in
-services/engine.py, and there is exactly one place to fix it.
-
-The mock fallback that used to live here is gone. It existed so the frontend
-could be built before the engine did; keeping it now would mean the dashboard
-could silently show fixture data instead of computed results, which is the one
-thing that must never happen in front of a judge. A failing endpoint should
-fail loudly.
+Routes delegate directly to ThreatEngine, which returns the response payloads
+defined in docs/api-contract.md.
 """
 
 from typing import Optional

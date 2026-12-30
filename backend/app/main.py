@@ -10,15 +10,20 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
+from sqlalchemy import inspect as sqla_inspect, text
 from backend.app.database import engine
 from backend.app.models.tables import Base
 from backend.app.middleware import TelemetryMiddleware
 from backend.app.api import store, telemetry, dashboard
 
 # ---------------------------------------------------------------------------
-# Create all tables on startup (idempotent)
+# Create all tables on startup (idempotent) + light schema guard for existing DBs
 # ---------------------------------------------------------------------------
 Base.metadata.create_all(bind=engine)
+with engine.begin() as _conn:
+    _cols = {c["name"] for c in sqla_inspect(_conn).get_columns("events")}
+    if "ground_truth" not in _cols:
+        _conn.execute(text("ALTER TABLE events ADD COLUMN ground_truth VARCHAR"))
 
 # ---------------------------------------------------------------------------
 # App

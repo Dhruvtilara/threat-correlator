@@ -1,28 +1,8 @@
 """
-backend/app/services/detect.py — Team 2.
+backend/app/services/detect.py
 
-Live classification for traffic arriving right now, plus the two things the
-middleware cannot work out on its own: which asset a path belongs to, and
-whether a browser session was involved.
-
-Three responsibilities:
-
-  1. SESSION FUSION. The sensor POSTs browser telemetry to /api/v1/telemetry as
-     its own row, so a server-side event has no idea whether a real browser was
-     driving it. Without fusion every request looks like a bot, including a
-     human typing their password. We keep a short-lived in-memory map of
-     session_id -> browser features and merge it into server events.
-
-  2. CLASSIFICATION. A rule layer over the same 47 features, used when no
-     trained model artifact is present. This is deliberate, not a stopgap:
-     the demo must work before the model exists, the rules are inspectable, and
-     a judge asking "what fired?" gets a threshold rather than a shrug. When
-     ml/artifacts/current.joblib appears, the model takes over and the rules
-     become the fallback.
-
-  3. EVIDENCE. Per-prediction reasons in plain English, as feature deviation
-     from a benign baseline. Exact, deterministic, and impossible to crash
-     mid-demo — which a SHAP call is not.
+Live request classification, asset route resolution, browser-telemetry fusion,
+and baseline-deviation evidence generation.
 """
 
 from __future__ import annotations
@@ -121,9 +101,7 @@ def asset_for(url_path: str) -> str:
 
 # ---------------------------------------------------------------- baselines
 #
-# (low, high) range seen in ordinary traffic. Used only to phrase evidence —
-# "47, normal range 0-2" is far more persuasive to a non-ML judge than a
-# signed Shapley value, and it cannot throw an exception on stage.
+# (low, high) reference ranges for normal traffic used to format evidence deviations.
 
 BASELINE: dict[str, tuple[float, float]] = {
     "req_rate_10s": (0, 3), "req_rate_60s": (3, 12), "req_rate_300s": (8, 40),
@@ -218,6 +196,8 @@ def _rules(f: dict, url_path: str, http_status: int) -> list[tuple[str, float, l
     hosting = _f(f, "asn_is_hosting")
     tool = _f(f, "ua_known_tool") or _f(f, "ua_missing")
 
+    is_auth = path.startswith("/login") or path.startswith("/api/v1/auth")
+
     # Volumetric flood — many requests, one endpoint.
     if r10 >= 40 or r60 >= 250:
         conf = min(0.99, 0.75 + r10 / 400)
@@ -225,23 +205,23 @@ def _rules(f: dict, url_path: str, http_status: int) -> list[tuple[str, float, l
                      ["req_rate_10s", "req_rate_60s", "payload_bytes",
                       "browser_telemetry_present"]))
 
-    # Credential stuffing — many ACCOUNTS from one source.
-    if users_tried >= 3 and fails_ip >= 3:
+    # Credential stuffing — many ACCOUNTS from one source on an auth endpoint.
+    if is_auth and users_tried >= 3 and fails_ip >= 3:
         conf = min(0.96, 0.62 + users_tried * 0.05 + (0.12 if no_js else 0))
         hits.append(("credential_stuffing", conf,
                      ["distinct_users_tried_60s", "auth_fail_ip_60s",
                       "browser_telemetry_present", "asn_is_hosting"]))
 
-    # Brute force — many attempts against ONE account.
-    if fails_user >= 4 and users_tried <= 2:
+    # Brute force — many attempts against ONE account on an auth endpoint.
+    if is_auth and fails_user >= 4 and users_tried <= 2:
         conf = min(0.97, 0.60 + fails_user * 0.05 + (0.10 if no_js else 0))
         hits.append(("brute_force", conf,
                      ["auth_fail_user_60s", "auth_fail_ip_60s",
                       "browser_telemetry_present", "interarrival_std_ms"]))
 
-    # Directory scanning — enumeration, mostly 404s.
-    if p404 >= 0.5 and paths >= 6:
-        conf = min(0.97, 0.65 + p404 * 0.25)
+    # Directory scanning — enumeration across multiple 404 paths or rapid sensitive-path 404 probes.
+    if (paths >= 6 and p404 >= 0.5) or (sensitive and http_status == 404 and (r60 > 12 or paths >= 4)):
+        conf = min(0.97, 0.72 + max(p404, 0.25) * 0.25)
         hits.append(("dir_scan", conf,
                      ["p404_ratio_60s", "unique_paths_60s", "path_entropy",
                       "sensitive_path_hit"]))
@@ -255,8 +235,8 @@ def _rules(f: dict, url_path: str, http_status: int) -> list[tuple[str, float, l
                      ["sensitive_path_hit", "browser_telemetry_present",
                       "req_rate_60s", "asn_is_hosting"]))
 
-    # Systematic scraping — high volume, resolving fine, no browser.
-    if no_js and r60 >= 15 and paths >= 8 and p404 < 0.3:
+    # Systematic scraping — high volume of 200 non-sensitive pages without browser telemetry.
+    if no_js and r60 >= 15 and paths >= 8 and p404 < 0.3 and not sensitive and http_status == 200:
         hits.append(("scraper", min(0.88, 0.50 + r60 / 120),
                      ["req_rate_60s", "unique_paths_60s",
                       "browser_telemetry_present", "interarrival_std_ms"]))
@@ -311,21 +291,11 @@ def _load_model():
 def classify(features: dict, url_path: str, http_status: int
              ) -> tuple[str, float, list[dict], Optional[str]]:
     """
-    -> (pred_class, confidence, evidence, attack_technique)
+    Classify a request into (pred_class, confidence, evidence, attack_technique).
 
-    THE RULES WIN WHEN THEY FIRE. The model only decides cases no rule covers.
-
-    That ordering is a safety property, not a fallback. The rules encode hard
-    thresholds — "four failed logins against one account inside 60 seconds" —
-    and no statistical model should be allowed to overrule that with "normal".
-
-    It is also a concrete failure this project hit. Every brute-force sample in
-    the training data is script-generated, so it carries
-    browser_telemetry_present = 0. A human hammering the login FORM has that
-    flag at 1 — a combination the model has never seen — and it duly labelled
-    25 consecutive failed passwords as `normal`. The rule layer caught it on
-    the fourth attempt. A model trained only on synthetic traffic cannot be the
-    sole authority on traffic that is not synthetic.
+    Deterministic threshold rules take precedence over the statistical model
+    when they fire (e.g., rapid auth failures against one account even with
+    browser telemetry present); otherwise the trained model decides.
     """
     hits = _rules(features, url_path, http_status)
     rule_cls, rule_conf, rule_keys = (max(hits, key=lambda h: h[1])
@@ -346,14 +316,22 @@ def classify(features: dict, url_path: str, http_status: int
 
     if rule_cls is not None:
         conf = max(rule_conf, model_conf) if model_cls == rule_cls else rule_conf
-        return rule_cls, round(min(0.99, conf), 2),             evidence_for(features, rule_keys),             technique_for(rule_cls, url_path, features, http_status)
+        return (
+            rule_cls,
+            round(min(0.99, conf), 2),
+            evidence_for(features, rule_keys),
+            technique_for(rule_cls, url_path, features, http_status),
+        )
 
-    # No rule fired — let the model generalise beyond the hand-written
-    # thresholds, which is exactly what it is for.
     if model_cls is not None:
         keys = [k for k in ("browser_telemetry_present", "auth_fail_ip_60s",
                             "req_rate_60s", "asn_is_hosting") if k in features]
-        return model_cls, round(model_conf, 2), evidence_for(features, keys),             technique_for(model_cls, url_path, features, http_status)
+        return (
+            model_cls,
+            round(model_conf, 2),
+            evidence_for(features, keys),
+            technique_for(model_cls, url_path, features, http_status),
+        )
 
     return "normal", 0.95, evidence_for(
         features, ["browser_telemetry_present", "req_rate_60s"]), None

@@ -118,13 +118,12 @@ class Asset(Base):
 
 class Event(Base):
     """
-    The seam between Team 1 (writes) and Team 2 (reads + fills predictions).
+    Observed HTTP and sensor events.
 
-    Team 1 fills everything up to and including features_json.
-    Team 2 fills pred_class, pred_confidence, evidence_json,
-          attack_technique, individual_priority.
-    Team 1 NEVER writes a prediction field.
-    Team 2 NEVER writes a raw field.
+    Raw request fields and extracted feature vectors are written at ingestion;
+    detector outputs (`pred_*`, `evidence_json`, `attack_technique`,
+    `individual_priority`) are filled by detection/scoring. `ground_truth` is
+    populated only for synthetic seeded corpora or verified benchmark rows.
     """
     __tablename__ = "events"
 
@@ -146,12 +145,15 @@ class Event(Base):
     raw_json = Column(Text, nullable=False, default="{}")    # original payload
     features_json = Column(Text, nullable=False, default="{}")  # 47-feature dict
 
-    # Written by Team 2 only — null on insert
+    # Detector outputs
     pred_class = Column(String, nullable=True)
     pred_confidence = Column(Float, nullable=True)
     evidence_json = Column(Text, nullable=True)
     attack_technique = Column(String, nullable=True)        # ATT&CK ID
     individual_priority = Column(String, nullable=True)     # P1..P4
+
+    # Synthetic or verified label used for offline evaluation/training
+    ground_truth = Column(String, nullable=True)
 
     incident_id = Column(String, ForeignKey("incidents.id"), nullable=True)
 

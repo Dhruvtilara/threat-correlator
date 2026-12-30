@@ -1,369 +1,144 @@
-# Adamantine — Backend Contract
+# Adamantine — Backend Specification
 
-**FROZEN.** Shared between Team 1 (Platform) and Team 2 (Intelligence). Nothing in this document
-changes without both teams agreeing. Companion to `docs/api-contract.md`, which governs the
-frontend seam.
-
-Every identifier below is **exact**. Not "roughly this" — the literal string. A renamed feature or a
-changed class label silently breaks the pipeline with no error message.
+Reference specification for backend modules, schemas, features, routes, and configuration. Companion to [api-contract.md](api-contract.md).
 
 ---
 
-## 1. Ownership
+## 1. Repository Layout
 
-| Path | Owner | Notes |
-|---|---|---|
-| `backend/app/models/tables.py` | **Neither team** | Schema. Ask before changing. |
-| `backend/scripts/seed.py` | **Neither team** | Team 2's day-one input. |
-| `backend/app/main.py`, `api/`, `core/` | Team 1 | |
-| `widget/adamantine-sensor.js` | Team 1 | |
-| `backend/app/middleware.py` | Team 1 | |
-| `backend/scripts/attack_sim.py` | Team 1 | |
-| `backend/ml/` | Team 2 | |
-| `backend/app/services/` | Team 2 | |
-| `backend/app/data/*.yaml`, `assets.csv` | Team 2 | |
-| `frontend/`, `demo-site/` | **Neither** | Done. Do not edit. |
-
-Rule: if you need something from the other team's file, ask them to add it. Do not edit across the
-line.
-
----
-
-## 2. Repo layout
-
-```
+```text
 backend/
 ├── app/
-│   ├── main.py                 Team 1 — app, CORS, static mounts, router include
-│   ├── middleware.py           Team 1 — server feature extraction
-│   ├── core/config.py          Team 1 — settings, env vars
-│   ├── models/tables.py        SHARED — schema
+│   ├── main.py                 FastAPI app, CORS, static mounts, background correlation loop
+│   ├── middleware.py           Server feature extraction, live classification, event persistence
+│   ├── counters.py             In-memory rolling IP/session rate counters
+│   ├── database.py             SQLAlchemy engine and session factory
+│   ├── schemas.py              Pydantic request/response schemas
+│   ├── core/config.py          Pydantic settings (env / .env)
+│   ├── models/
+│   │   ├── constants.py        Enumerations, priority bands, risk terms, default weights
+│   │   ├── tables.py           Core store and security tables (SQLAlchemy)
+│   │   └── security_tables.py  Feedback, ModelVersion, IncidentFingerprint
 │   ├── api/
-│   │   ├── telemetry.py        Team 1 — POST /api/v1/telemetry
-│   │   ├── store.py            Team 1 — POST /login, demo-site routes
-│   │   └── dashboard.py        Team 1 — all /api/v1/* dashboard endpoints
+│   │   ├── telemetry.py        POST /api/v1/telemetry
+│   │   ├── store.py            Sample Store auth, catalogue, checkout routes
+│   │   └── dashboard.py        /api/v1/* dashboard endpoints
 │   ├── services/
-│   │   ├── engine.py           Team 2 — ThreatEngine (the seam)
-│   │   ├── enrich.py           Team 2
-│   │   ├── detect.py           Team 2
-│   │   ├── correlate.py        Team 2
-│   │   ├── prioritize.py       Team 2
-│   │   └── recommend.py        Team 2
+│   │   ├── engine.py           ThreatEngine facade and SVG entity co-occurrence graph
+│   │   ├── enrich.py           Offline asset, CVE, KEV/EPSS, Feodo/Tor enrichment
+│   │   ├── detect.py           Session fusion, route-to-asset mapping, rule/model detection
+│   │   ├── correlate.py        Entity-graph clustering and campaign fingerprint matching
+│   │   ├── prioritize.py       Six-term risk scoring
+│   │   └── recommend.py        MITRE ATT&CK playbook lookup and template narrative
 │   └── data/
-│       ├── assets.csv          Team 2
-│       ├── path_cve_map.yaml   Team 2
-│       ├── attack_map.yaml     Team 2
-│       ├── playbooks.yaml      Team 2
-│       └── feeds/              Team 2 — cached, gitignored
+│       ├── assets.csv          Asset inventory and criticality weights
+│       ├── path_cve_map.yaml   Probed path -> CVE and expected exposure status
+│       ├── attack_map.yaml     Class/feature -> MITRE ATT&CK tactic & technique mapping
+│       ├── playbooks.yaml      Human-authored response steps by technique ID
+│       └── feeds/              Cached threat-intel feeds (gitignored)
 ├── ml/
-│   ├── features.py             Team 2 — FEATURE_NAMES lives here
-│   ├── train.py                Team 2
-│   ├── evaluate.py             Team 2
-│   └── artifacts/              gitignored
+│   ├── features.py             FEATURE_NAMES (47 features) and vector validation
+│   ├── train.py                Grouped holdout training, calibration, promotion gate
+│   └── artifacts/              Saved .joblib models and holdout_ids.json (gitignored)
 └── scripts/
-    ├── seed.py                 SHARED
-    ├── attack_sim.py           Team 1
-    └── fetch_feeds.py          Team 2
+    ├── seed.py                 Seeds products, demo accounts, assets, and synthetic events
+    ├── generate_events.py      30-day synthetic traffic generator
+    ├── fetch_feeds.py          Downloads public KEV, EPSS, Feodo, Tor feeds
+    ├── attack_sim.py           Localhost attack traffic generator
+    ├── verify_intelligence.py  Checks against freshly seeded DB
+    └── verify_live.py          End-to-end HTTP verification against running server
 
-widget/adamantine-sensor.js     Team 1
-adamantine.db                   gitignored
+widget/adamantine-sensor.js     Browser telemetry script
+tests/                          Pytest unit and integration tests
 ```
 
 ---
 
-## 3. The `Event` schema — the seam
+## 2. Core `Event` Schema (SQLAlchemy)
 
-Team 1 writes rows. Team 2 reads them. Nothing else crosses.
+Declared in `backend/app/models/tables.py`:
 
-```python
-class Event(SQLModel, table=True):
-    id: int | None = Field(default=None, primary_key=True)
-    tenant_id: str = "sample-store"
-    ts: datetime                      # UTC, timezone-aware
-    session_id: str | None            # s_<8 hex>  — None for direct API hits
-    source: str                       # see SOURCES
+- Identity & timing: `id`, `tenant_id` (`"sample-store"`), `ts` (UTC `DateTime`), `session_id` (`s_<8 hex>` or `None`), `source` (`widget | server | firewall | email_gw | edr`)
+- Network & target: `src_ip`, `asn` (`None` in live mode without GeoIP DB), `country` (`None` in live mode without GeoIP DB), `user_id` (`u_<6 hex>`), `asset_id` (FK to `assets.asset_id`), `url_path`, `http_status`
+- Payloads: `raw_json`, `features_json` (47-feature dict)
+- Detector outputs (populated by `middleware.py` on live requests and by `generate_events.py` on seeded rows): `pred_class`, `pred_confidence`, `evidence_json`, `attack_technique`, `individual_priority`
+- Ground truth: `ground_truth` (populated on synthetic seeded rows only; `None` for live requests)
+- Incident link: `incident_id` (FK to `incidents.id`)
 
-    src_ip: str
-    asn: int | None
-    country: str | None               # ISO-3166 alpha-2
-    user_id: str | None               # u_<6 hex>, hashed
-    asset_id: str | None              # must match a row in assets.csv
-    url_path: str
-    http_status: int
-
-    raw_json: str                     # original payload, JSON string
-    features_json: str                # dict of the 47 features, JSON string
-
-    # Written by Team 2 (null on insert)
-    pred_class: str | None
-    pred_confidence: float | None
-    evidence_json: str | None
-    attack_technique: str | None      # ATT&CK ID, e.g. "T1110.004"
-    individual_priority: str | None   # P1..P4
-```
-
-**Team 1 fills everything up to `features_json`. Team 2 fills the rest.** Team 1 never writes a
-prediction; Team 2 never writes a raw field.
+`backend/ml/train.py` (`load_dataset()`) reads `Event.ground_truth` plus explicit analyst rows from `Feedback` — it never trains on `Event.pred_class`.
 
 ---
 
-## 4. Feature names — the highest drift risk
+## 3. Feature Vector (`backend/ml/features.py`)
 
-Defined once, in `backend/ml/features.py`:
+`FEATURE_NAMES = SERVER_FEATURES (30) + BROWSER_FEATURES (16) + FUSION_FEATURES (1)` = 47 features.
 
-```python
-FEATURE_NAMES = SERVER_FEATURES + BROWSER_FEATURES + FUSION_FEATURES   # 47 total
-```
-
-The middleware and the sensor must emit **these exact keys**. A typo produces a silently missing
-feature, not an error.
-
-### `SERVER_FEATURES` — 30, Team 1 middleware
-
-```
-req_rate_10s              req_rate_60s              req_rate_300s
-auth_fail_ip_60s          auth_fail_user_60s        distinct_users_tried_60s
-auth_success_after_fails
-unique_paths_60s          p404_ratio_60s            path_entropy
-sensitive_path_hit
-interarrival_mean_ms      interarrival_std_ms
-payload_bytes             payload_bytes_std         resp_bytes_60s
-header_count              ua_missing                ua_known_tool
-ua_entropy                accept_lang_missing       header_order_hash_known
-asn_is_hosting            country_risk              ip_reputation_hit
-is_tor_exit
-session_age_s             requests_this_session     hour_of_day
-is_off_hours
-```
-
-> **No TLS/JA3/JA4 fingerprinting.** uvicorn terminates TLS and does not expose the handshake.
-> It is not obtainable in this stack — do not spend time on it.
-
-Rate features use in-memory `collections.deque` keyed by IP. **Do not query the database for rate
-math** — it will not keep up.
-
-`ip_reputation_hit` and `is_tor_exit` read Team 2's cached feed files. Team 1 reads them; Team 2
-populates them. If the files are absent, emit `0`.
-
-### `BROWSER_FEATURES` — 16, Team 1 sensor
-
-```
-mouse_move_count          mouse_path_entropy
-keystroke_count           keystroke_interval_mean   keystroke_interval_std
-form_fill_ms              paste_events
-click_count               time_to_first_click_ms
-scroll_events             page_dwell_ms             focus_blur_count
-screen_w                  screen_h
-tz_offset                 hardware_concurrency
-```
-
-Absent (no sensor ran) → **all 16 are `None`**, not `0`. `HistGradientBoostingClassifier` handles
-NaN natively; zeros would be a lie.
-
-> **Never transmit keystroke values.** Timings only. This is the privacy answer.
-
-### `FUSION_FEATURES` — 1
-
-```
-browser_telemetry_present     # 1 if sensor telemetry was fused, else 0
-```
-
-Highest-importance feature in the model. Set by Team 1 at fusion time.
+- **`SERVER_FEATURES` (30):** Computed in `backend/app/counters.py` using rolling `collections.deque` windows (`10s`, `60s`, `300s`).
+  - `session_age_s` and `requests_this_session` track per-`session_id` state when a session/telemetry cookie is present, defaulting to `0.0` / `1` for stateless requests.
+  - `header_order_hash_known` is fixed at `0` (not implemented in uvicorn/ASGI).
+  - `ip_reputation_hit` and `is_tor_exit` are populated live via `enrich.py` from cached `feodo_ips.txt` and `tor_exits.txt` when present.
+- **`BROWSER_FEATURES` (16):** Collected by `widget/adamantine-sensor.js` (timings and counts only; key identities and form values are never read). Missing browser telemetry leaves all 16 fields as `None` (mapped to `NaN`), never `0`.
+- **`FUSION_FEATURES` (1):** `browser_telemetry_present` (`1` when browser telemetry is fused via `session_id` or `adamantine_sid`, else `0`).
 
 ---
 
-## 5. Enumerations — exact strings
+## 4. Enumerations (`backend/app/models/constants.py`)
 
-### `CLASSES` (7) — model output, `pred_class`
-```
-normal  brute_force  credential_stuffing  dir_scan  flood  scraper  slow_recon
-```
-
-### `SOURCES` — `Event.source`
-```
-widget  server  firewall  email_gw  edr
-```
-Only `widget` and `server` are produced live. The rest come from `seed.py`.
-
-### Priority bands
-```
-P1 >= 80    P2 >= 60    P3 >= 35    P4 < 35
-```
-Applied identically to `Event.individual_priority` and `Incident.priority`.
-
-### Entity kinds
-```
-ip  subnet  asn  user  ua_hash  asset  session  cve
-```
-
-### Feedback labels
-```
-confirmed_threat  false_positive  reclassify
-```
-
-### Incident status
-```
-open  confirmed  false_positive  closed
-```
+- **`CLASSES` (7):** `normal`, `brute_force`, `credential_stuffing`, `dir_scan`, `flood`, `scraper`, `slow_recon`
+- **`SOURCES`:** `widget`, `server`, `firewall`, `email_gw`, `edr`
+- **Priority bands:** `P1 >= 80`, `P2 >= 60`, `P3 >= 35`, `P4 < 35`
+- **`ENTITY_KINDS`:** `ip`, `subnet`, `asn`, `user`, `ua_hash`, `asset`, `session`, `cve`
+- **`FEEDBACK_LABELS`:** `confirmed_threat`, `false_positive`, `reclassify`
+- **`INCIDENT_STATUSES`:** `open`, `confirmed`, `false_positive`, `closed`
 
 ---
 
-## 6. `ThreatEngine` — the code seam
+## 5. `ThreatEngine` (`backend/app/services/engine.py`)
 
-`backend/app/services/engine.py`. Team 2 writes it, Team 1 imports it. One instance, created at
-startup.
-
-```python
-class ThreatEngine:
-    def score_event(self, event_id: int) -> None:          # fills pred_* on the row
-    def correlate(self) -> int:                            # returns incidents touched
-    def get_overview(self) -> dict
-    def get_incidents(self, priority=None, status=None, limit=50, offset=0) -> dict
-    def get_incident(self, incident_id: str) -> dict
-    def submit_feedback(self, incident_id: str, label: str, analyst: str, note=None) -> dict
-    def get_model(self) -> dict
-    def retrain(self) -> dict
-    def rollback(self, version: str) -> dict
-    def get_review_queue(self) -> dict
-    def get_metrics(self) -> dict
-    def get_weights(self) -> dict
-    def set_weights(self, weights: dict) -> dict
-```
-
-> **Every `get_*` returns the response body from `docs/api-contract.md` verbatim.** Same keys, same
-> nesting, same types. Team 1's route handlers are one line: call the method, return the dict. No
-> reshaping in the API layer — if the shape is wrong, it is fixed in `engine.py`.
-
-**Until `engine.py` exists**, Team 1's handlers read `frontend/mocks/*.json` from disk and return
-them. Do this on day one — it lets the dashboard run against a real server immediately, with
-`USE_MOCKS = false`.
+Primary service methods:
+- `score_event(event_id)` / `score_all_unscored()`
+- `correlate(lookback_days=30, now=None)` — clusters non-normal events, preserves `INC-XXXX` IDs and analyst status by event-overlap matching, updates `IncidentFingerprint` records
+- `get_overview()`, `get_incidents(...)`, `get_incident(incident_id)`
+- `submit_feedback(...)`, `get_review_queue(limit=25)`, `submit_event_feedback(...)`
+- `get_model()`, `retrain()`, `rollback(version)`
+- `get_metrics()`, `get_weights()`, `set_weights(weights)`
 
 ---
 
-## 7. Routes
+## 6. Routes and Auth
 
-### Sample Store — Team 1
-```
-GET  /                        demo-site/index.html
-GET  /products                demo-site/products.html      (?page=1..50)
-GET  /products/{id}           demo-site/product.html
-GET  /cart /checkout /login /register /account /admin
-POST /login                   JSON {email, password} -> 200 | 401
-GET  /actuator/env            demo-site/actuator-env.json   ** MUST return 200 **
-GET  /sitemap.xml  /robots.txt
-GET  /.env  /.git/config  /wp-admin/  /phpmyadmin/   ** MUST return 404 **
-GET  /adamantine-sensor.js    widget/adamantine-sensor.js
-```
+- **Store routes (`backend/app/api/store.py` & `main.py`):** `/`, `/products`, `/products/{id}`, `/cart`, `/checkout`, `/login`, `/register`, `/account`, `/admin`, `/actuator/env` (returns 200 demo exposure), `/sitemap.xml`, `/robots.txt`, `/adamantine-sensor.js`, plus 404 honeypot paths (`/.env`, `/.git/config`, `/wp-admin/`, `/phpmyadmin/`).
+- **Dashboard & telemetry API (`backend/app/api/dashboard.py` & `telemetry.py`):** `POST /api/v1/telemetry` (`X-Adamantine-Key`), `/api/v1/overview`, `/api/v1/incidents`, `/api/v1/incidents/{id}`, `/api/v1/incidents/{id}/feedback`, `POST /api/v1/correlate`, `/api/v1/model`, `/api/v1/model/retrain`, `/api/v1/model/rollback`, `/api/v1/review-queue`, `/api/v1/review-queue/label`, `/api/v1/metrics`, `/api/v1/settings/weights`.
+- **CORS:** `http://localhost:8000` and `http://127.0.0.1:8000`.
 
-Test accounts, password `demo1234` for all:
-
-| Email | `user_id` |
-|---|---|
-| `alice@samplestore.test` | `u_8f2a1c` |
-| `bob@samplestore.test` | `u_3b71ef` |
-| `carol@samplestore.test` | `u_c04d92` |
-
-### API — Team 1
-```
-POST /api/v1/telemetry                   header X-Adamantine-Key: adm_live_demo
-GET  /api/v1/overview
-GET  /api/v1/incidents
-GET  /api/v1/incidents/{id}
-POST /api/v1/incidents/{id}/feedback
-GET  /api/v1/model
-POST /api/v1/model/retrain
-POST /api/v1/model/rollback
-GET  /api/v1/review-queue
-GET  /api/v1/metrics
-GET  /api/v1/settings/weights
-PUT  /api/v1/settings/weights
-```
-
-CORS: allow `http://localhost:8000` only.
+Demo store accounts (password `demo1234`):
+- `alice@samplestore.test` (`u_8f2a1c`)
+- `bob@samplestore.test` (`u_3b71ef`)
+- `carol@samplestore.test` (`u_c04d92`)
 
 ---
 
-## 8. Conventions
+## 7. Configuration and Correlation Tuning
 
-| | |
-|---|---|
-| Timestamps | ISO 8601 UTC with `Z`. Store timezone-aware. |
-| Session IDs | `s_` + 8 lowercase hex |
-| User IDs | `u_` + 6 lowercase hex, hashed from email |
-| Incident IDs | `INC-` + 4 digits, zero-padded |
-| Playbook IDs | `PB-C-###` `PB-E-###` `PB-R-###` `PB-H-###` |
-| Model versions | `v{major}.{minor}.{patch}`, patch bumps on retrain |
-| Risk scores | float, 1 decimal, 0–100 |
-| Confidences | float, 0.0–1.0 |
-| ASN | integer, no `AS` prefix |
-| Country | ISO-3166 alpha-2, uppercase |
-| Money | none anywhere |
+`backend/app/core/config.py`:
+- `DATABASE_URL = "sqlite:///./adamantine.db"`
+- `API_KEY = "adm_live_demo"` (local demo sensor key, not an external secret)
+- `OFFLINE = 0`
+- `TRUSTED_PROXIES = ""`
+- `MODEL_PATH = "backend/ml/artifacts/current.joblib"`
+- `EDGE_CUT_THRESHOLD = 0.9`
+- `SIMILARITY_THRESHOLD = 0.88`
+- `MAX_CLUSTER_EVENTS = 250`
 
----
+`backend/app/services/correlate.py` links events using exponential decay `base * exp(-gap_hours / tau)` up to a hard maximum `window` in hours:
 
-## 9. Config
-
-`backend/app/core/config.py`, all overridable by env var:
-
-```
-DATABASE_URL      = "sqlite:///./adamantine.db"
-API_KEY           = "adm_live_demo"
-OFFLINE           = 0        # 1 blocks all outbound HTTP; feeds read cache only
-MODEL_PATH        = "backend/ml/artifacts/current.joblib"
-EDGE_CUT_THRESHOLD    = 0.9      # sum of edge weights below this -> no link
-SIMILARITY_THRESHOLD  = 0.75     # historical campaign fingerprint match
-MAX_CLUSTER_EVENTS    = 200      # above this, re-split with Louvain
-
-# Correlation windows are PER ENTITY TYPE, not global. base_weight applies at
-# zero time gap; the link expires past window_minutes.
-CORRELATION_WINDOWS = {
-    # entity kind   base_weight   window_minutes
-    "session":      (1.0,   None),   # never expires
-    "ip":           (1.0,   30),
-    "user":         (0.8,   120),
-    "subnet":       (0.7,   60),
-    "ua_hash":      (0.6,   360),
-    "asn":          (0.4,   360),
-    "cve":          (0.5,   1440),
-}
-```
-
-> **Roadmap, not v1:** decay each edge by `base_weight * exp(-gap_hours / tau)`
-> rather than expiring it at a hard cutoff. That allows 24-hour windows on the
-> weak links (`asn`, `ua_hash`) without merge bombs — a day-old ASN match then
-> contributes ~0.1 and can tip a cluster only alongside other evidence, never on
-> its own. Do not build this until basic correlation passes its acceptance test.
-
-**No secrets in this project.** No LLM keys, no third-party accounts. If anyone adds a `.env`
-requiring a credential, something has gone wrong.
-
----
-
-## 10. Rules that will actually bite
-
-1. **Feature names come from `ml/features.py` and nowhere else.** The sensor and middleware import
-   or mirror that list. Never retype a feature name.
-2. **Missing browser features are `None`, never `0`.**
-3. **`/actuator/env` returns 200.** Every other probe path returns 404. This is the demo.
-4. **Never train on model predictions.** Only human labels from the feedback table.
-5. **Split by `session_id`, never by row**, when evaluating. `GroupShuffleSplit`. Row-wise splitting
-   leaks near-duplicate requests and produces a fake 99.9%.
-6. **Report PR-AUC and FPR at 90% recall.** Never accuracy alone — classes are ~1:50.
-7. **Rate features from in-memory deques**, not SQL.
-8. **All feeds cached to disk.** Nothing calls out during a demo. `OFFLINE=1` must work.
-9. **Neither team edits `frontend/` or `demo-site/`.** They are finished.
-10. **`ThreatEngine` returns contract shapes verbatim.** No reshaping in the API layer.
-
----
-
-## 11. Day-one order
-
-| Who | First thing |
-|---|---|
-| Shared | `models/tables.py`, then `scripts/seed.py` |
-| Team 1 | FastAPI app serving `demo-site/` + dashboard endpoints returning mocks from disk |
-| Team 2 | `ml/features.py` with `FEATURE_NAMES` frozen — everyone else depends on it |
-
-Team 1 cannot write the sensor or middleware until `FEATURE_NAMES` exists. Team 2 cannot build
-correlation until `seed.py` has populated the database. Those two files are the critical path;
-everything else can start once they land.
+| Entity | Base Weight | Tau (h) | Hard Window (h) | Cap |
+|---|---:|---:|---:|---:|
+| `session` | 1.00 | 24.0 | 48.0 | 400 |
+| `ip` | 1.00 | 1.5 | 6.0 | 400 |
+| `user` | 0.80 | 3.0 | 12.0 | 120 |
+| `subnet` | 0.70 | 3.0 | 12.0 | 300 |
+| `cve` | 0.50 | 12.0 | 24.0 | 200 |
+| `ua_hash` | 0.55 | 8.0 | 24.0 | 200 |
+| `asn` | 0.40 | 8.0 | 24.0 | 250 |
+| `asset` | 0.25 | 4.0 | 12.0 | 150 |

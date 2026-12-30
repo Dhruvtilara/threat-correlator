@@ -47,7 +47,7 @@
                     </section>
                     
                     <section class="card">
-                        <h3>Triage Time Comparison</h3>
+                        <h3>Triage Time Comparison (Assumed Baseline)</h3>
                         <div class="grid-2">
                             <div class="triage-box">
                                 <div style="color:var(--text-secondary); font-size: 13px; text-transform: uppercase;">Manual Estimate</div>
@@ -55,13 +55,16 @@
                                 <div style="font-size: 12px; color:var(--text-secondary);">Seconds per incident</div>
                             </div>
                             <div class="triage-box" style="border: 2px solid var(--accent-blue);">
-                                <div style="color:var(--text-secondary); font-size: 13px; text-transform: uppercase;">Adamantine</div>
+                                <div style="color:var(--text-secondary); font-size: 13px; text-transform: uppercase;">Grouped Review Assumption</div>
                                 <div class="triage-highlight" id="trAda"></div>
                                 <div style="font-size: 12px; color:var(--text-secondary);">Seconds per incident</div>
                             </div>
                         </div>
-                        <div style="text-align: center; font-size: 18px; font-weight: bold; color: var(--accent-blue);">
-                            <span id="trReduction"></span>% Reduction in triage time
+                        <div style="text-align: center; font-size: 16px; font-weight: bold; color: var(--accent-blue);">
+                            <span id="trReduction"></span>% estimated reduction
+                        </div>
+                        <div style="text-align: center; font-size: 12px; color: var(--text-secondary); margin-top: 6px;">
+                            Illustrative baseline assumption (15 min manual vs 38 s grouped review), not measured from user trials.
                         </div>
                     </section>
                 </div>

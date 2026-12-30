@@ -1,71 +1,73 @@
 """
-backend/app/middleware.py  — Team 1
-Intercepts every HTTP request to the FastAPI app and writes an Event row.
-Team 1 fills all fields up to and including features_json.
-Team 2 fills pred_*, evidence_json, attack_technique, individual_priority.
+backend/app/middleware.py
+HTTP telemetry middleware: extracts server features, fuses browser telemetry,
+classifies requests, enriches with local feeds, and persists Event rows.
 """
 import json
+import logging
 import time
 from datetime import datetime, timezone
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
+from backend.app.core.config import settings
 from backend.app.counters import ip_counter
 from backend.app.database import SessionLocal
 from backend.app.models.tables import Event
 from backend.app.services import detect, enrich as enr, prioritize as prio
 
-# Paths that generate noise without security signal — skip logging
-# Paths that generate noise without security signal.
-#
-# /api/v1/ and /dashboard MUST be here. The dashboard polls /api/v1/overview
-# every 2 seconds; without this the platform logs its own poll as an event,
-# "Events Processed" climbs on its own with nobody touching the site, and the
-# analyst's console pollutes the very dataset it is displaying.
-# `/adamantine-sensor.js` and `/widget/` are here for the same reason as
-# `/dashboard`: fetching our own sensor is the platform observing itself. Left
-# in, the script tag on every store page logged an event, and the sensor's own
-# download was classified as scraper traffic inside the incident it created.
+logger = logging.getLogger(__name__)
+
+# Skip static assets, dashboard polling, API docs, and sensor script fetches.
 _SKIP_PREFIXES = (
     "/static/", "/mocks/", "/dashboard-static/", "/favicon",
     "/api/v1/", "/dashboard", "/docs", "/openapi.json", "/redoc",
     "/adamantine-sensor.js", "/widget/",
 )
 
-# Paths that must return exactly 404 — explicit probe honeypots
+# Paths that must return 404 probe responses
 _PROBE_404_PATHS = frozenset([
     "/.env", "/.git/config", "/wp-admin/", "/wp-admin",
     "/phpmyadmin/", "/phpmyadmin",
 ])
 
 
+def client_ip_for(request: Request) -> str:
+    """Resolve client IP, honouring X-Forwarded-For only from configured trusted proxies."""
+    peer_ip = request.client.host if request.client else "127.0.0.1"
+    trusted = settings.trusted_proxy_set()
+    if trusted and peer_ip in trusted:
+        xff = request.headers.get("x-forwarded-for", "")
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        for hop in reversed(hops):
+            if hop not in trusted:
+                return hop
+        if hops:
+            return hops[0]
+    return peer_ip
+
+
 class TelemetryMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         start = time.monotonic()
         path = request.url.path
-        src_ip = (request.client.host if request.client else "127.0.0.1")
+        src_ip = client_ip_for(request)
         payload_bytes = int(request.headers.get("content-length", 0))
         user_agent = request.headers.get("user-agent")
         accept_lang = request.headers.get("accept-language")
         header_count = len(request.headers)
         session_id: str | None = request.cookies.get("session_id")
-        # Telemetry fusion key. `session_id` only exists once someone has logged
-        # in, so fusing on it alone meant every pre-login request from a real
-        # browser -- including the failed logins we most need to tell apart from
-        # a script -- found no telemetry and was recorded as "not a browser".
-        # The sensor mirrors its own id into `adamantine_sid` for exactly this.
-        # Kept separate from session_id: that column means "authenticated
-        # session" and the ML grouped split relies on it.
+        # Fall back to adamantine_sid for pre-login browser fusion while keeping
+        # Event.session_id reserved for authenticated sessions.
         telemetry_key: str | None = (session_id
                                      or request.cookies.get("adamantine_sid"))
 
-        # Record request in counters BEFORE the response
         ip_counter.record_request(
             ip=src_ip,
             path=path,
             payload_bytes=payload_bytes,
-            session_id=session_id,
+            session_id=telemetry_key,
         )
 
         response = await call_next(request)
@@ -73,14 +75,19 @@ class TelemetryMiddleware(BaseHTTPMiddleware):
         duration_ms = int((time.monotonic() - start) * 1000)
         resp_bytes = int(response.headers.get("content-length", 0))
 
-        # Record response counters
         ip_counter.record_response(src_ip, response.status_code, resp_bytes)
 
-        # Skip noisy static asset paths
         if any(path.startswith(p) for p in _SKIP_PREFIXES):
             return response
 
-        # Build the 30-feature server vector (from deques — no DB query)
+        asset_id = detect.asset_for(path)
+
+        # Enrich first so IP reputation and Tor flags from cached feeds are
+        # included in the live feature vector. ASN and country remain None in
+        # live mode because no local GeoIP/ASN database is bundled.
+        enrichment = enr.enrich(path, response.status_code, asset_id,
+                                src_ip, None, None)
+
         server_feats = ip_counter.get_features(
             ip=src_ip,
             path=path,
@@ -88,29 +95,19 @@ class TelemetryMiddleware(BaseHTTPMiddleware):
             user_agent=user_agent,
             accept_lang=accept_lang,
             header_count=header_count,
-            session_id=session_id,
+            session_id=telemetry_key,
+            ip_reputation_hit=enrichment.ip_reputation_hit,
+            is_tor_exit=enrichment.is_tor_exit,
+            asn_is_hosting=enrichment.asn_is_hosting,
+            country_risk=enrichment.country_risk,
         )
 
-        # Fuse browser telemetry onto the server-observed features. Without this
-        # every request looks like a bot — including a human typing their own
-        # password — because the sensor reports separately from the server.
         features = detect.fuse(server_feats, telemetry_key)
-
-        # Which asset answered this path. Left None, asset_criticality falls to
-        # its floor and every incident is under-scored.
-        asset_id = detect.asset_for(path)
-
-        # Classify now, not later: correlation only considers non-normal
-        # events, so an unclassified row is invisible to the whole pipeline.
         pred_class, pred_conf, evidence, technique = detect.classify(
             features, path, response.status_code)
-
-        enrichment = enr.enrich(path, response.status_code, asset_id,
-                                src_ip, None, None)
         scored = prio.score_event(pred_conf, enrichment,
                                   datetime.now(timezone.utc))
 
-        # Raw request snapshot (safe — no credentials stored)
         raw = {
             "method": request.method,
             "path": path,
@@ -129,8 +126,8 @@ class TelemetryMiddleware(BaseHTTPMiddleware):
                 session_id=session_id,
                 source="server",
                 src_ip=src_ip,
-                asn=None,        # enriched later by Team 2
-                country=None,    # enriched later by Team 2
+                asn=None,        # unavailable live without a local GeoIP/ASN DB
+                country=None,    # unavailable live without a local GeoIP/ASN DB
                 user_id=ip_counter.last_user_for(src_ip),
                 asset_id=asset_id,
                 url_path=path,
@@ -147,8 +144,7 @@ class TelemetryMiddleware(BaseHTTPMiddleware):
             db.commit()
         except Exception as exc:
             db.rollback()
-            if True:  # always log in dev
-                print(f"[middleware] Event insert failed: {exc}")
+            logger.warning("Event insert failed: %s", exc)
         finally:
             db.close()
 

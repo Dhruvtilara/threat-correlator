@@ -1,3 +1,12 @@
+function esc(val) {
+    return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     const urlParams = new URLSearchParams(window.location.search);
     const id = urlParams.get('id');
@@ -13,7 +22,7 @@ document.addEventListener('DOMContentLoaded', () => {
 async function fetchIncidentDetail(id) {
     showLoading('loadingState');
     try {
-        const incident = await api(`/api/v1/incidents/${id}`);
+        const incident = await api(`/api/v1/incidents/${encodeURIComponent(id)}`);
         document.getElementById('loadingState').style.display = 'none';
         document.getElementById('incidentContent').style.display = 'grid';
         
@@ -43,20 +52,34 @@ function renderIncident(inc) {
     contrastPill.textContent = inc.priority;
     contrastPill.className = `priority-pill color-${inc.priority}`;
 
+    // Compute actual individual event priorities rather than assuming P4.
+    const prioOrder = ['P1', 'P2', 'P3', 'P4'];
+    const presentPrios = [...new Set((inc.events || []).map(e => e.individual_priority || 'P4'))]
+        .sort((a, b) => prioOrder.indexOf(a) - prioOrder.indexOf(b));
+    const highestEvPrio = presentPrios[0] || 'P4';
+    const contrastEvPill = document.getElementById('contrastEventPriority');
+    contrastEvPill.textContent = presentPrios.length ? presentPrios.join(' / ') : 'P4';
+    contrastEvPill.className = `priority-pill color-${highestEvPrio}`;
+    document.getElementById('contrastDesc').textContent = presentPrios.length
+        ? `Individual events scored ${presentPrios.join(' / ')} on their own (highest: ${highestEvPrio}); correlation scored the combined incident as ${inc.priority}.`
+        : `Correlated incident priority: ${inc.priority}.`;
+
     // 2. Risk Breakdown (Stacked Bar)
-    const breakdown = inc.risk_breakdown;
+    const breakdown = inc.risk_breakdown || {};
     const segments = ['model_confidence', 'asset_criticality', 'exploitability', 'blast_radius', 'kill_chain_depth', 'recency'];
     const colors = ['#dc2626', '#ea580c', '#ca8a04', '#64748b', '#3b82f6', '#8b5cf6'];
     
     const bar = document.getElementById('riskBar');
     const labels = document.getElementById('riskLabels');
+    bar.innerHTML = '';
+    labels.innerHTML = '';
     
     segments.forEach((seg, i) => {
-        const data = breakdown[seg];
-        const pct = (data.points / inc.risk_score) * 100;
+        const data = breakdown[seg] || { raw: 0, weight: 0, points: 0 };
+        const pct = inc.risk_score > 0 ? (data.points / inc.risk_score) * 100 : 0;
         
-        bar.insertAdjacentHTML('beforeend', `<div class="stacked-segment" style="width: ${pct}%; background-color: ${colors[i]}" title="${seg}: ${data.raw} x ${data.weight} = ${data.points}"></div>`);
-        labels.insertAdjacentHTML('beforeend', `<div class="risk-label" style="color: ${colors[i]}">${seg.replace(/_/g, ' ')}<br><strong style="color:white">${data.points.toFixed(1)} pts</strong></div>`);
+        bar.insertAdjacentHTML('beforeend', `<div class="stacked-segment" style="width: ${pct}%; background-color: ${colors[i]}" title="${esc(seg)}: ${esc(data.raw)} x ${esc(data.weight)} = ${esc(data.points)}"></div>`);
+        labels.insertAdjacentHTML('beforeend', `<div class="risk-label" style="color: ${colors[i]}">${esc(seg.replace(/_/g, ' '))}<br><strong style="color:white">${Number(data.points).toFixed(1)} pts</strong></div>`);
     });
 
     // 3. Summary
@@ -64,34 +87,36 @@ function renderIncident(inc) {
 
     // 4. Kill Chain
     const kcContainer = document.getElementById('killChain');
-    inc.kill_chain.forEach(stage => {
+    kcContainer.innerHTML = '';
+    (inc.kill_chain || []).forEach(stage => {
         kcContainer.insertAdjacentHTML('beforeend', `
             <div class="kc-stage">
-                <div class="kc-tactic">${stage.tactic}</div>
-                <div class="kc-tech">${stage.technique_id} - ${stage.technique}</div>
-                <div style="font-size: 11px; margin-top: 10px; color: var(--accent-blue);">${stage.event_count} events</div>
+                <div class="kc-tactic">${esc(stage.tactic)}</div>
+                <div class="kc-tech">${esc(stage.technique_id)} - ${esc(stage.technique)}</div>
+                <div style="font-size: 11px; margin-top: 10px; color: var(--accent-blue);">${esc(stage.event_count)} events</div>
             </div>
         `);
     });
 
-    // 5. Entity Graph
-    document.getElementById('entityGraphContainer').innerHTML = inc.entity_graph_svg;
+    // 5. Entity Graph (server-rendered SVG)
+    document.getElementById('entityGraphContainer').innerHTML = inc.entity_graph_svg || '';
 
     // 6. Threat Intel
     const tiContainer = document.getElementById('threatIntel');
-    inc.threat_intel.forEach(ti => {
+    tiContainer.innerHTML = '';
+    (inc.threat_intel || []).forEach(ti => {
         let loudHtml = '';
         if (ti.in_kev) {
-            loudHtml = `<div style="background: rgba(239, 68, 68, 0.2); border: 1px solid var(--accent-red); color: var(--accent-red); padding: 10px; border-radius: 4px; margin-bottom: 10px; font-weight: bold;">⚠️ CISA KEV MATCH: Active Exploitation in the Wild</div>`;
+            loudHtml = `<div style="background: rgba(239, 68, 68, 0.2); border: 1px solid var(--accent-red); color: var(--accent-red); padding: 10px; border-radius: 4px; margin-bottom: 10px; font-weight: bold;">CISA KEV MATCH: Listed as Actively Exploited</div>`;
         }
         tiContainer.insertAdjacentHTML('beforeend', `
             ${loudHtml}
             <div style="font-size: 13px; line-height: 1.6;">
-                <strong>${ti.value}</strong> (${ti.name})<br>
-                Source: ${ti.source}<br>
-                EPSS: ${ti.epss}<br>
-                Triggered by path: <code class="path-chip">${ti.triggered_by_path}</code><br>
-                Matched Asset: ${ti.matched_asset} (${ti.matched_software})
+                <strong>${esc(ti.value)}</strong> (${esc(ti.name)})<br>
+                Source: ${esc(ti.source)}<br>
+                EPSS: ${esc(ti.epss ?? 'N/A')}<br>
+                Triggered by path: <code class="path-chip">${esc(ti.triggered_by_path ?? 'N/A')}</code><br>
+                Matched Asset: ${esc(ti.matched_asset ?? 'None')} (${esc(ti.matched_software ?? 'N/A')})
             </div>
         `);
     });
@@ -99,13 +124,13 @@ function renderIncident(inc) {
     // 7. Similar Past Incident
     if (inc.similar_incident) {
         const sim = inc.similar_incident;
-        const chips = sim.shared.map(s => `<span style="background:var(--bg-hover); padding:2px 8px; border-radius:12px; font-size:11px; margin:2px; display:inline-block;">${s}</span>`).join('');
+        const chips = (sim.shared || []).map(s => `<span style="background:var(--bg-hover); padding:2px 8px; border-radius:12px; font-size:11px; margin:2px; display:inline-block;">${esc(s)}</span>`).join('');
         document.getElementById('similarIncident').innerHTML = `
             <div style="display:flex; align-items:center; gap: 15px; margin-bottom: 15px;">
-                <div style="font-size: 32px; font-weight: bold; color: var(--accent-blue);">${(sim.similarity * 100).toFixed(0)}%</div>
-                <div>Match to <strong>${sim.id}</strong><br><span style="color:var(--text-secondary); font-size:12px;">${sim.days_ago} days ago • Verdict: ${sim.verdict}</span></div>
+                <div style="font-size: 32px; font-weight: bold; color: var(--accent-blue);">${(Number(sim.similarity) * 100).toFixed(0)}%</div>
+                <div>Match to <strong>${esc(sim.id)}</strong><br><span style="color:var(--text-secondary); font-size:12px;">${esc(sim.days_ago)} days ago • Verdict: ${esc(sim.verdict)}</span></div>
             </div>
-            <div><strong>Shared Entities & Tactics:</strong><br><div style="margin-top: 8px;">${chips}</div></div>
+            <div><strong>Shared Entities &amp; Tactics:</strong><br><div style="margin-top: 8px;">${chips}</div></div>
         `;
     } else {
         document.getElementById('similarIncident').innerHTML = `<div style="color:var(--text-secondary)">No highly similar past incidents found.</div>`;
@@ -113,36 +138,36 @@ function renderIncident(inc) {
 
     // 8. Events Table
     const tbody = document.getElementById('eventsTbody');
-    inc.events.forEach(ev => {
-        // Individual Priority cell
-        const prioCell = `<span class="priority-pill color-${ev.individual_priority}">${ev.individual_priority}</span>`;
+    tbody.innerHTML = '';
+    (inc.events || []).forEach(ev => {
+        const prio = ev.individual_priority || 'P4';
+        const prioCell = `<span class="priority-pill color-${esc(prio)}">${esc(prio)}</span>`;
         
         const tr = document.createElement('tr');
         tr.style.cursor = 'pointer';
         tr.onclick = () => {
             const evRow = document.getElementById(`ev-details-${ev.id}`);
-            evRow.style.display = evRow.style.display === 'none' ? 'table-row' : 'none';
+            if (evRow) evRow.style.display = evRow.style.display === 'none' ? 'table-row' : 'none';
         };
         
         tr.innerHTML = `
-            <td>${fmtTime(ev.ts)}</td>
-            <td style="font-family:monospace">${ev.src_ip}</td>
-            <td style="font-family:monospace">${ev.url_path}</td>
-            <td>${ev.http_status}</td>
-            <td>${ev.pred_class}</td>
-            <td>${ev.pred_confidence.toFixed(2)}</td>
+            <td>${esc(fmtTime(ev.ts))}</td>
+            <td style="font-family:monospace">${esc(ev.src_ip)}</td>
+            <td style="font-family:monospace">${esc(ev.url_path)}</td>
+            <td>${esc(ev.http_status)}</td>
+            <td>${esc(ev.pred_class)}</td>
+            <td>${ev.pred_confidence != null ? Number(ev.pred_confidence).toFixed(2) : '-'}</td>
             <td>${prioCell}</td>
         `;
         tbody.appendChild(tr);
 
-        // Evidence expansion row
-        const evHtml = ev.evidence.map(e => `
+        const evHtml = (ev.evidence || []).map(e => `
             <tr>
-                <td style="padding:4px 0;"><strong>${e.feature}</strong></td>
-                <td>Value: ${e.value}</td>
-                <td>Baseline: ${e.baseline}</td>
-                <td><span style="color:var(--accent-red)">Deviation: ${e.deviation}</span></td>
-                <td><em>${e.note}</em></td>
+                <td style="padding:4px 0;"><strong>${esc(e.feature)}</strong></td>
+                <td>Value: ${esc(e.value ?? 'absent')}</td>
+                <td>Baseline: ${esc(e.baseline)}</td>
+                <td><span style="color:var(--accent-red)">Deviation: ${esc(e.deviation)}</span></td>
+                <td><em>${esc(e.note)}</em></td>
             </tr>
         `).join('');
 
@@ -156,21 +181,22 @@ function renderIncident(inc) {
 
     // 9. Recommendations
     const recContainer = document.getElementById('recommendations');
-    const recs = inc.recommendations;
+    recContainer.innerHTML = '';
+    const recs = inc.recommendations || {};
     ['containment', 'eradication', 'recovery', 'hunt'].forEach(group => {
         if (!recs[group] || recs[group].length === 0) return;
         
-        let html = `<div class="rec-group"><h4>${group}</h4>`;
+        let html = `<div class="rec-group"><h4>${esc(group)}</h4>`;
         recs[group].forEach(r => {
-            let q = r.query ? `<div class="rec-query">${r.query}</div>` : '';
+            let q = r.query ? `<div class="rec-query">${esc(r.query)}</div>` : '';
             html += `
                 <div class="rec-item">
                     <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-                        <span class="rec-id">${r.id}</span>
-                        <span style="font-size:11px; color:var(--text-secondary)">ETA: ${r.eta_min}m • ${r.owner}</span>
+                        <span class="rec-id">${esc(r.id)}</span>
+                        <span style="font-size:11px; color:var(--text-secondary)">ETA: ${esc(r.eta_min)}m • ${esc(r.owner)}</span>
                     </div>
-                    <div style="font-size:13px; font-weight:bold; margin-bottom:5px;">${r.action}</div>
-                    <div style="font-size:12px; color:var(--text-secondary);">Rollback: ${r.rollback}</div>
+                    <div style="font-size:13px; font-weight:bold; margin-bottom:5px;">${esc(r.action)}</div>
+                    <div style="font-size:12px; color:var(--text-secondary);">Rollback: ${esc(r.rollback)}</div>
                     ${q}
                 </div>
             `;
@@ -179,17 +205,21 @@ function renderIncident(inc) {
         recContainer.insertAdjacentHTML('beforeend', html);
     });
 
-    // 10. Narrative
+    // 10. Narrative (rendered safely via textContent)
     const narContainer = document.getElementById('incNarrative');
-    inc.narrative.split('\n\n').forEach(p => {
-        narContainer.insertAdjacentHTML('beforeend', `<p style="margin-bottom: 10px;">${p}</p>`);
+    narContainer.innerHTML = '';
+    (inc.narrative || '').split('\n\n').filter(Boolean).forEach(p => {
+        const el = document.createElement('p');
+        el.style.marginBottom = '10px';
+        el.textContent = p;
+        narContainer.appendChild(el);
     });
 }
 
 async function submitFeedback(label) {
     const id = new URLSearchParams(window.location.search).get('id');
     try {
-        const res = await api(`/api/v1/incidents/${id}/feedback`, {
+        const res = await api(`/api/v1/incidents/${encodeURIComponent(id)}/feedback`, {
             method: 'POST',
             body: JSON.stringify({ label, analyst: "demo" })
         });

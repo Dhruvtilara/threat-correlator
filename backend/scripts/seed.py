@@ -1,9 +1,9 @@
 """
-backend/scripts/seed.py  — SHARED (Team 1 + Team 2)
-DO NOT change IDs, emails, or user_id values — these are the demo contract.
+backend/scripts/seed.py
+Seeds demo store products, test accounts, assets, and synthetic events.
 
 Run:
-    python backend/scripts/seed.py
+    python -m backend.scripts.seed
 """
 import sys
 import os
@@ -126,9 +126,8 @@ def seed_db():
         db.flush()  # get IDs before seeding events
 
         # ---- Events ----
-        # 30 days of history: benign traffic plus five planted campaigns.
-        # EVENTS ONLY — no incidents. correlate() has to rediscover the
-        # campaigns from the events alone, which is the whole demonstration.
+        # 30 days of synthetic events without pre-built incidents so correlate()
+        # discovers incidents directly from the event table.
         print("Seeding events (30 days of history)...")
         stats = seed_events(db, Event)
         print(f"  {stats['total']:,} events  "
