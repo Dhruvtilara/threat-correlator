@@ -10,6 +10,11 @@ Correlates scattered web security events into multi-stage incidents, scores thei
 
 [Overview](#project-overview) · [The Main Idea](#the-main-idea) · [Screenshots](#screenshots) · [Installation and Usage](#installation-and-usage)
 
+<br />
+<br />
+
+<img src="screenshotssih/01-overview.png" alt="Adamantine SOC Dashboard Overview" width="100%" />
+
 </div>
 
 ---
@@ -36,27 +41,22 @@ When those signals share a session, IP, subnet, user agent, or targeted vulnerab
 
 Captured from the live local server (`uvicorn backend.app.main:app --port 8000`) running against the seeded dataset (`52,964` events correlated into `7` incidents, `3` actionable):
 
-### 1. SOC Dashboard Overview (`http://localhost:8000/dashboard/`)
-Shows total processed events, open incidents, P1 critical count, 30-day threat trend, priority breakdown, and the live event stream.
-
-![Dashboard Overview](screenshotssih/01-overview.png)
-
-### 2. Prioritized Incident Queue (`http://localhost:8000/dashboard/incidents.html`)
+### Prioritized Incident Queue (`http://localhost:8000/dashboard/incidents.html`)
 Ranks correlated incidents by combined risk score with color-coded breakdown bars and affected assets.
 
 ![Incident Queue](screenshotssih/02-incidents.png)
 
-### 3. Incident Detail & Correlation (`http://localhost:8000/dashboard/incident.html?id=INC-0007`)
+### Incident Detail & Correlation (`http://localhost:8000/dashboard/incident.html?id=INC-0007`)
 Shows how individual `P4` events correlate into a `P1` multi-stage incident, along with the 6-term risk breakdown, MITRE ATT&CK kill chain, entity graph, and CISA KEV / EPSS enrichment.
 
 ![Incident Detail](screenshotssih/03-incident-detail.png)
 
-### 4. Platform Metrics (`http://localhost:8000/dashboard/metrics.html`)
+### Platform Metrics (`http://localhost:8000/dashboard/metrics.html`)
 Displays the alert reduction funnel (`52,964` raw events → `3,034` candidate alerts → `7` incidents → `3` actionable), precision-recall curve, and correlation value metrics.
 
 ![Platform Metrics](screenshotssih/04-metrics.png)
 
-### 5. Sample Store Target App (`http://localhost:8000/`)
+### Sample Store Target App (`http://localhost:8000/`)
 The built-in demo e-commerce app protected by Adamantine's middleware and browser telemetry sensor.
 
 ![Sample Store](screenshotssih/05-sample-store.png)
